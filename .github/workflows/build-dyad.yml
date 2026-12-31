@@ -1,4 +1,4 @@
-name: Build Dyad (Full Pro + Unlimited Agent)
+name: Build Dyad (Full Pro + Unlimited Agent) [Windows x64]
 
 on:
   workflow_dispatch:
@@ -12,74 +12,6 @@ permissions:
   contents: write
 
 jobs:
-  build-macos:
-    runs-on: macos-latest
-
-    steps:
-      - name: Checkout this repo
-        uses: actions/checkout@v4
-
-      - name: Clone Dyad source
-        run: git clone https://github.com/dyad-sh/dyad.git dyad-src
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Install dependencies (no scripts)
-        working-directory: ./dyad-src
-        run: npm install --ignore-scripts
-
-      - name: Install macOS DMG maker
-        working-directory: ./dyad-src
-        run: npm install --ignore-scripts --no-save @electron-forge/maker-dmg@7.11.1
-
-      - name: Rebuild DMG native dependencies
-        working-directory: ./dyad-src
-        run: |
-          # npm install intentionally skips lifecycle scripts, so both native
-          # addons used by appdmg must be compiled explicitly for the runner.
-          ./node_modules/.bin/node-gyp rebuild --directory node_modules/macos-alias
-          ./node_modules/.bin/node-gyp rebuild --directory node_modules/fs-xattr
-          test -f node_modules/macos-alias/build/Release/volume.node
-          test -f node_modules/fs-xattr/build/Release/xattr.node
-
-      - name: Install native binaries (ripgrep + git)
-        working-directory: ./dyad-src
-        env:
-          # @vscode/ripgrep uses this token for authenticated GitHub API requests.
-          # Without it, GitHub-hosted runners can hit the anonymous API rate limit (403).
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          echo "Installing ripgrep binary..."
-          npm_config_arch=x64 node node_modules/@vscode/ripgrep/lib/postinstall.js
-          echo "✅ ripgrep installed"
-          echo "Installing git binary (dugite)..."
-          npm_config_arch=x64 node node_modules/dugite/script/download-git.js
-          echo "✅ dugite git installed"
-
-      - name: Apply all patches (Unlimited Agent + Full Pro)
-        run: python3 .github/scripts/apply-patches.py ./dyad-src darwin
-
-      - name: Build Dyad (macOS Intel x64 DMG)
-        working-directory: ./dyad-src
-        run: npm run make -- --arch=x64
-        env:
-          NODE_OPTIONS: "--max-old-space-size=4096"
-          E2E_TEST_BUILD: "true"
-
-      - name: List output files
-        working-directory: ./dyad-src
-        run: find out/ -type f -name "*.dmg" 2>/dev/null
-
-      - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dyad-macos-dmg
-          path: dyad-src/out/make/**/*.dmg
-          if-no-files-found: error
-
   build-windows:
     runs-on: windows-latest
 
@@ -140,33 +72,21 @@ jobs:
           path: dyad-src/out/make/squirrel.windows/x64/*.exe
           if-no-files-found: error
 
-  release:
-    needs: [build-macos, build-windows]
-    runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch'
-
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Create GitHub Release and upload apps
+      - name: Create GitHub Release and upload installer
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        shell: bash
         run: |
           set -euo pipefail
 
           RELEASE_TAG="${RELEASE_TAG_INPUT:-build-${GITHUB_RUN_NUMBER}}"
           RELEASE_TITLE="Dyad Full Pro + Unlimited Agent — ${RELEASE_TAG}"
-          mapfile -t assets < <(find artifacts -type f \( -name '*.dmg' -o -name '*.exe' \) | sort)
+          mapfile -t assets < <(find dyad-src/out/make/squirrel.windows/x64 -type f -name '*.exe' | sort)
 
-          dmg_count=$(printf '%s\n' "${assets[@]}" | grep -c '\.dmg$' || true)
-          exe_count=$(printf '%s\n' "${assets[@]}" | grep -c '\.exe$' || true)
-          if [ "${dmg_count}" -eq 0 ] || [ "${exe_count}" -eq 0 ]; then
-            echo "Expected both .dmg and .exe assets; found dmg=${dmg_count} exe=${exe_count}."
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "No Windows .exe build files found."
             exit 1
           fi
 
