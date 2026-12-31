@@ -224,6 +224,140 @@ def patch_explore_chat_history(content):
     )
 
 
+REAL_KEY_CHECK = "Boolean(settings.providerSettings?.auto?.apiKey?.value)"
+
+
+def patch_local_agent_handler(content):
+    return _replace_once(
+        content,
+        "      isDyadPro: isDyadProEnabled(settings),\n"
+        "      canUseExplorerSubagent:\n"
+        "        !buildMode &&\n"
+        "        isDyadProEnabled(settings) &&\n"
+        "        settings.enableExplorerSubagent !== false &&\n"
+        '        settings.agentToolConsents?.spawn_agent !== "never",\n'
+        "      canUseImplementerSubagent:\n"
+        "        !buildMode &&\n"
+        "        isDyadProEnabled(settings) &&\n"
+        "        isImplementerSubagentEnabled(settings) &&\n"
+        "        !readOnly &&\n"
+        "        !planModeOnly,\n"
+        "      canUseAdvancedSubagentTools:\n"
+        "        !buildMode &&\n"
+        "        isDyadProEnabled(settings) &&\n"
+        "        settings.enableAdvancedSubagents === true,\n",
+        "      isDyadPro:\n"
+        "        isDyadProEnabled(settings) &&\n"
+        f"        {REAL_KEY_CHECK},\n"
+        "      canUseExplorerSubagent:\n"
+        "        !buildMode &&\n"
+        "        isDyadProEnabled(settings) &&\n"
+        f"        {REAL_KEY_CHECK} &&\n"
+        "        settings.enableExplorerSubagent !== false &&\n"
+        '        settings.agentToolConsents?.spawn_agent !== "never",\n'
+        "      canUseImplementerSubagent:\n"
+        "        !buildMode &&\n"
+        "        isDyadProEnabled(settings) &&\n"
+        f"        {REAL_KEY_CHECK} &&\n"
+        "        isImplementerSubagentEnabled(settings) &&\n"
+        "        !readOnly &&\n"
+        "        !planModeOnly,\n"
+        "      canUseAdvancedSubagentTools:\n"
+        "        !buildMode &&\n"
+        "        isDyadProEnabled(settings) &&\n"
+        f"        {REAL_KEY_CHECK} &&\n"
+        "        settings.enableAdvancedSubagents === true,\n",
+        "local agent Pro tool gating",
+    )
+
+
+def patch_local_agent_basic_mode(content):
+    return _replace_once(
+        content,
+        "      basicAgentMode: !readOnly && !planModeOnly && isBasicAgentMode(settings),\n",
+        "      basicAgentMode:\n"
+        "        !readOnly &&\n"
+        "        !planModeOnly &&\n"
+        "        (isBasicAgentMode(settings) ||\n"
+        "          !Boolean(settings.providerSettings?.auto?.apiKey?.value)),\n",
+        "local agent basic mode",
+    )
+
+
+def patch_token_count_handlers(content):
+    return _replace_once(
+        content,
+        "        basicAgentMode:\n"
+        '          selectedChatMode === "local-agent" && isBasicAgentMode(settings),\n',
+        "        basicAgentMode:\n"
+        '          selectedChatMode === "local-agent" &&\n'
+        "          (isBasicAgentMode(settings) ||\n"
+        "            !Boolean(settings.providerSettings?.auto?.apiKey?.value)),\n",
+        "token count basic agent mode",
+    )
+
+
+def patch_chat_stream_handlers(content):
+    content = _replace_once(
+        content,
+        "        const codeExplorerAvailable =\n"
+        "          isDyadProEnabled(settings) &&\n"
+        "          settings.enableExplorerSubagent !== false &&\n"
+        '          settings.agentToolConsents?.["spawn_agent"] !== "never";\n',
+        "        const hasRealDyadKey = Boolean(\n"
+        "          settings.providerSettings?.auto?.apiKey?.value,\n"
+        "        );\n"
+        "        const codeExplorerAvailable =\n"
+        "          isDyadProEnabled(settings) &&\n"
+        "          hasRealDyadKey &&\n"
+        "          settings.enableExplorerSubagent !== false &&\n"
+        '          settings.agentToolConsents?.["spawn_agent"] !== "never";\n',
+        "code explorer prompt availability",
+    )
+    content = _replace_once(
+        content,
+        "        const historyExplorerAvailable =\n"
+        "          isDyadProEnabled(settings) &&\n"
+        '          settings.agentToolConsents?.["explore_chat_history"] !== "never";\n'
+        "        const implementerAvailable =\n"
+        '          selectedChatMode === "local-agent" &&\n'
+        "          isDyadProEnabled(settings) &&\n"
+        "          isImplementerSubagentEnabled(settings);\n",
+        "        const historyExplorerAvailable =\n"
+        "          isDyadProEnabled(settings) &&\n"
+        "          hasRealDyadKey &&\n"
+        '          settings.agentToolConsents?.["explore_chat_history"] !== "never";\n'
+        "        const implementerAvailable =\n"
+        '          selectedChatMode === "local-agent" &&\n'
+        "          isDyadProEnabled(settings) &&\n"
+        "          hasRealDyadKey &&\n"
+        "          isImplementerSubagentEnabled(settings);\n",
+        "history explorer and implementer prompt availability",
+    )
+    content = _replace_once(
+        content,
+        "          basicAgentMode: isBasicAgentMode(settings),\n",
+        "          basicAgentMode:\n"
+        "            isBasicAgentMode(settings) ||\n"
+        "            !Boolean(settings.providerSettings?.auto?.apiKey?.value),\n",
+        "chat stream basic agent mode",
+    )
+    return content
+
+
+def patch_compaction(content):
+    return _replace_once(
+        content,
+        "    const compactionModel = isDyadProEnabled(storedSettings)\n"
+        "      ? await resolveModelSelection({\n",
+        "    const compactionModel =\n"
+        "      isDyadProEnabled(storedSettings) &&\n"
+        "      Boolean(storedSettings.providerSettings?.auto?.apiKey?.value)\n"
+        "      ? await resolveModelSelection({\n",
+        "Pro compaction model gating",
+    )
+
+
 if PLATFORM == "darwin":
     _edit("forge.config.ts", patch_forge)
 
@@ -242,4 +376,18 @@ _edit(
     "src/pro/main/ipc/handlers/local_agent/tools/explore_chat_history_subagent.ts",
     patch_explore_chat_history,
 )
+_edit(
+    "src/pro/main/ipc/handlers/local_agent/local_agent_handler.ts",
+    patch_local_agent_handler,
+)
+_edit(
+    "src/pro/main/ipc/handlers/local_agent/local_agent_handler.ts",
+    patch_local_agent_basic_mode,
+)
+_edit(
+    "src/ipc/handlers/chat_stream_handlers.ts",
+    patch_chat_stream_handlers,
+)
+_edit("src/ipc/handlers/compaction/compaction_handler.ts", patch_compaction)
+_edit("src/ipc/handlers/token_count_handlers.ts", patch_token_count_handlers)
 print("All patches applied.")
