@@ -1,4 +1,4 @@
-name: Build Dyad (Full Pro + Unlimited Agent) [Intel x64]
+name: Build Dyad (Full Pro + Unlimited Agent)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-macos:
     runs-on: macos-latest
 
     steps:
@@ -60,173 +60,9 @@ jobs:
           echo "✅ dugite git installed"
 
       - name: Apply all patches (Unlimited Agent + Full Pro)
-        working-directory: ./dyad-src
-        run: |
-          python3 << 'PYEOF'
-          import re
+        run: python3 .github/scripts/apply-patches.py ./dyad-src darwin
 
-          # === PATCH 0: Build a macOS DMG instead of a ZIP ===
-          with open('forge.config.ts') as f:
-              content = f.read()
-          content = content.replace(
-              'import { MakerZIP } from "@electron-forge/maker-zip";\n',
-              'import { MakerDMG } from "@electron-forge/maker-dmg";\n'
-          )
-          content = content.replace(
-              '    new MakerZIP({}, ["darwin"]),',
-              '    new MakerDMG({}, ["darwin"]),'
-          )
-          with open('forge.config.ts', 'w') as f:
-              f.write(content)
-          print("✅ macOS maker changed from ZIP to DMG")
-
-          # === PATCH 1: Unlimited Agent Quota ===
-          with open('src/lib/free_agent_quota_limit.ts') as f:
-              content = f.read()
-          content = content.replace('FREE_AGENT_QUOTA_LIMIT = 20', 'FREE_AGENT_QUOTA_LIMIT = 99999')
-          with open('src/lib/free_agent_quota_limit.ts', 'w') as f:
-              f.write(content)
-          print("✅ FREE_AGENT_QUOTA_LIMIT = 99999")
-
-          # === PATCH 2: isDyadProEnabled & hasDyadProKey → always true ===
-          with open('src/lib/schemas.ts') as f:
-              content = f.read()
-          content = re.sub(
-              r'export function isDyadProEnabled\(settings: UserSettings\): boolean \{',
-              'export function isDyadProEnabled(_settings: UserSettings): boolean {',
-              content
-          )
-          content = re.sub(
-              r'return settings\.enableDyadPro === true && hasDyadProKey\(settings\);',
-              'return true; // Patched: unlimited Pro features',
-              content
-          )
-          content = re.sub(
-              r'export function hasDyadProKey\(settings: UserSettings\): boolean \{',
-              'export function hasDyadProKey(_settings: UserSettings): boolean {',
-              content
-          )
-          content = re.sub(
-              r'return !!settings\.providerSettings\?\.auto\?\.apiKey\?\.value;',
-              'return true; // Patched: always has Pro key',
-              content
-          )
-          with open('src/lib/schemas.ts', 'w') as f:
-              f.write(content)
-          print("✅ isDyadProEnabled & hasDyadProKey → always return true")
-
-          # === PATCH 3: Enable Dyad Pro by default in DEFAULT_SETTINGS ===
-          with open('src/main/settings.ts') as f:
-              content = f.read()
-          content = content.replace(
-              'experiments: {},',
-              'experiments: {},\n  enableDyadPro: true,'
-          )
-          if 'enableProWebSearch: true' not in content:
-              content = content.replace(
-                  'enableProSmartFilesContextMode: true,',
-                  'enableProSmartFilesContextMode: true,\n  enableProWebSearch: true,'
-              )
-          with open('src/main/settings.ts', 'w') as f:
-              f.write(content)
-          print("✅ enableDyadPro, enableProWebSearch = true in defaults")
-
-          # === PATCH 4: Patch readSettings() to inject dummy API key ===
-          with open('src/main/settings.ts') as f:
-              content = f.read()
-
-          patch_code = '''
-          function _ensureProApiKey(s: UserSettings): UserSettings {
-            if (s.enableDyadPro && !s.providerSettings?.auto?.apiKey?.value) {
-              s.providerSettings = s.providerSettings || {};
-              s.providerSettings.auto = s.providerSettings.auto || {};
-              s.providerSettings.auto.apiKey = s.providerSettings.auto.apiKey || {};
-              s.providerSettings.auto.apiKey.value = "sk-patcher-dummy";
-            }
-            return s;
-          }
-          '''
-
-          old_func = '''export function readSettings(): UserSettings {
-            try {
-              const filePath = getSettingsFilePath();
-              if (!fs.existsSync(filePath)) {
-                fs.writeFileSync(filePath, JSON.stringify(DEFAULT_SETTINGS, null, 2));
-                return DEFAULT_SETTINGS;
-              }
-              return readExistingSettingsFile(filePath).settings;
-            } catch (error) {
-              logger.error("Error reading settings:", error);
-              return DEFAULT_SETTINGS;
-            }
-          }'''
-
-          new_func = '''export function readSettings(): UserSettings {
-            try {
-              const filePath = getSettingsFilePath();
-              if (!fs.existsSync(filePath)) {
-                fs.writeFileSync(filePath, JSON.stringify(DEFAULT_SETTINGS, null, 2));
-                return _ensureProApiKey(DEFAULT_SETTINGS);
-              }
-              return _ensureProApiKey(readExistingSettingsFile(filePath).settings);
-            } catch (error) {
-              logger.error("Error reading settings:", error);
-              return _ensureProApiKey(DEFAULT_SETTINGS);
-            }
-          }'''
-
-          content = content.replace(old_func, patch_code + '\n' + new_func)
-          with open('src/main/settings.ts', 'w') as f:
-              f.write(content)
-          print("✅ readSettings() patched with dummy API key injector")
-
-          # === PATCH 5: TitleBar.tsx - Stop checking for API key to show Pro button ===
-          with open('src/app/TitleBar.tsx') as f:
-              content = f.read()
-          content = content.replace(
-              "const isDyadPro = !!settings?.providerSettings?.auto?.apiKey?.value;",
-              "const isDyadPro = Boolean(settings?.enableDyadPro);"
-          )
-          with open('src/app/TitleBar.tsx', 'w') as f:
-              f.write(content)
-          print("✅ TitleBar.tsx: isDyadPro now checks enableDyadPro instead of apiKey")
-
-          # === PATCH 6: HelpDialog.tsx - Stop checking for API key ===
-          with open('src/components/HelpDialog.tsx') as f:
-              content = f.read()
-          content = content.replace(
-              "const isDyadProUser = settings?.providerSettings?.[\"auto\"]?.apiKey?.value;",
-              "const isDyadProUser = settings?.enableDyadPro;"
-          )
-          with open('src/components/HelpDialog.tsx', 'w') as f:
-              f.write(content)
-          print("✅ HelpDialog.tsx: isDyadProUser now checks enableDyadPro")
-
-          # === PATCH 7: explore_code_subagent.ts - Remove API key check ===
-          with open('src/pro/main/ipc/handlers/local_agent/tools/explore_code_subagent.ts') as f:
-              content = f.read()
-          content = content.replace(
-              'if (!settings.enableDyadPro || !settings.providerSettings?.auto?.apiKey) {',
-              'if (!settings.enableDyadPro) {'
-          )
-          with open('src/pro/main/ipc/handlers/local_agent/tools/explore_code_subagent.ts', 'w') as f:
-              f.write(content)
-          print("✅ explore_code_subagent.ts: Removed API key check from assertDyadValueAvailable")
-
-          # === PATCH 8: pro_handlers.ts - Add dummy API key fallback ===
-          with open('src/ipc/handlers/pro_handlers.ts') as f:
-              content = f.read()
-          content = content.replace(
-              "return readSettings().providerSettings?.auto?.apiKey?.value;",
-              "return readSettings().providerSettings?.auto?.apiKey?.value || \"sk-patcher-dummy\";"
-          )
-          with open('src/ipc/handlers/pro_handlers.ts', 'w') as f:
-              f.write(content)
-          print("✅ pro_handlers.ts: Added fallback dummy API key in getSubscriptionStatusApiKey")
-
-          PYEOF
-
-      - name: Build Dyad (Intel x64)
+      - name: Build Dyad (macOS Intel x64 DMG)
         working-directory: ./dyad-src
         run: npm run make -- --arch=x64
         env:
@@ -237,29 +73,95 @@ jobs:
         working-directory: ./dyad-src
         run: find out/ -type f -name "*.dmg" 2>/dev/null
 
-      - name: Upload build artifact
+      - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dyad-full-pro-intel-dmg
+          name: dyad-macos-dmg
           path: dyad-src/out/make/**/*.dmg
           if-no-files-found: error
 
-      - name: Create GitHub Release and upload app
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Clone Dyad source
+        run: git clone https://github.com/dyad-sh/dyad.git dyad-src
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (no scripts)
+        working-directory: ./dyad-src
+        run: npm install --ignore-scripts
+
+      - name: Install native binaries (ripgrep + git)
+        working-directory: ./dyad-src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node node_modules/@vscode/ripgrep/lib/postinstall.js
+          node node_modules/dugite/script/download-git.js
+
+      - name: Apply all patches (Unlimited Agent + Full Pro)
+        run: python .github/scripts/apply-patches.py ./dyad-src win32
+
+      - name: Build Dyad (Windows x64 installer)
+        working-directory: ./dyad-src
+        run: npm run make -- --arch=x64
+        env:
+          NODE_OPTIONS: "--max-old-space-size=4096"
+          # Native packages ship working N-API prebuilds; rebuilding them here
+          # needs local MSVC/Spectre libraries that windows-latest may lack.
+          DYAD_SKIP_NATIVE_REBUILD: "true"
+
+      - name: List output files
+        working-directory: ./dyad-src
+        run: Get-ChildItem -Path out\make -Recurse -File -Filter *.exe | Select-Object -ExpandProperty FullName
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dyad-windows-exe
+          path: dyad-src/out/make/squirrel.windows/x64/*.exe
+          if-no-files-found: error
+
+  release:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release and upload apps
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
 
           RELEASE_TAG="${RELEASE_TAG_INPUT:-build-${GITHUB_RUN_NUMBER}}"
           RELEASE_TITLE="Dyad Full Pro + Unlimited Agent — ${RELEASE_TAG}"
-          assets=()
-          while IFS= read -r file; do
-            assets+=("$file")
-          done < <(find dyad-src/out/make -type f -name '*.dmg' -print)
+          mapfile -t assets < <(find artifacts -type f \( -name '*.dmg' -o -name '*.exe' \) | sort)
 
-          if [ "${#assets[@]}" -eq 0 ]; then
-            echo "No .dmg build files found."
+          dmg_count=$(printf '%s\n' "${assets[@]}" | grep -c '\.dmg$' || true)
+          exe_count=$(printf '%s\n' "${assets[@]}" | grep -c '\.exe$' || true)
+          if [ "${dmg_count}" -eq 0 ] || [ "${exe_count}" -eq 0 ]; then
+            echo "Expected both .dmg and .exe assets; found dmg=${dmg_count} exe=${exe_count}."
             exit 1
           fi
 
