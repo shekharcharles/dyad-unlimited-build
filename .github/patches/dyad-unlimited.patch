@@ -1,0 +1,2399 @@
+diff --git a/src/app/TitleBar.tsx b/src/app/TitleBar.tsx
+index f6b792c1..ac56985d 100644
+--- a/src/app/TitleBar.tsx
++++ b/src/app/TitleBar.tsx
+@@ -84,7 +84,7 @@ export const TitleBar = () => {
+     }
+   };
+ 
+-  const isDyadPro = !!settings?.providerSettings?.auto?.apiKey?.value;
++  const isDyadPro = Boolean(settings?.enableDyadPro);
+   const isDyadProEnabled = Boolean(settings?.enableDyadPro);
+ 
+   return (
+diff --git a/src/components/HelpDialog.tsx b/src/components/HelpDialog.tsx
+index 56e916c1..1d0b4b1b 100644
+--- a/src/components/HelpDialog.tsx
++++ b/src/components/HelpDialog.tsx
+@@ -343,7 +343,7 @@ export function HelpDialog() {
+     : null;
+   const { userBudget } = useUserBudgetInfo();
+   const posthog = usePostHog();
+-  const isDyadProUser = settings?.providerSettings?.["auto"]?.apiKey?.value;
++  const isDyadProUser = settings?.enableDyadPro;
+ 
+   // ---------------------------------------------------------------------------
+   // Navigation and lifecycle
+diff --git a/src/ipc/handlers/compaction/compaction_handler.ts b/src/ipc/handlers/compaction/compaction_handler.ts
+index 47e0eb97..2801eebc 100644
+--- a/src/ipc/handlers/compaction/compaction_handler.ts
++++ b/src/ipc/handlers/compaction/compaction_handler.ts
+@@ -5,7 +5,10 @@
+ 
+ import fs from "node:fs";
+ import path from "node:path";
+-import { getAuxiliarySettings } from "@/lib/auxiliaryModel";
++import {
++  getAuxiliarySettings,
++  resolveAuxiliaryModel,
++} from "@/lib/auxiliaryModel";
+ import { IpcMainInvokeEvent } from "electron";
+ import { streamText, ModelMessage } from "ai";
+ import log from "electron-log";
+@@ -41,7 +44,6 @@ import {
+   getAiHeaders,
+   DYAD_INTERNAL_REQUEST_ID_HEADER,
+ } from "@/ipc/utils/provider_options";
+-import { isDyadProEnabled } from "@/lib/schemas";
+ import {
+   normalizeModelSelection,
+   resolveDefaultModelSelection,
+@@ -216,15 +218,22 @@ export async function performCompaction(
+           : await resolveDefaultModelSelection(storedSettings);
+     // Stored connections describe an earlier turn, not this auxiliary request.
+     const { connection: _connection, ...modelIdentity } = selectedModel;
+-    const compactionModel = isDyadProEnabled(storedSettings)
+-      ? await resolveModelSelection({
+-          model: PRO_COMPACTION_MODEL,
+-          preferredEffortLevel:
+-            storedSettings.modelEffortPreferences?.[
++    const auxiliaryModel = await resolveAuxiliaryModel(
++      { ...storedSettings, selectedModel: modelIdentity },
++      PRO_COMPACTION_MODEL,
++    );
++    const compactionModel = await resolveModelSelection({
++      model: auxiliaryModel,
++      preferredEffortLevel:
++        auxiliaryModel === PRO_COMPACTION_MODEL
++          ? storedSettings.modelEffortPreferences?.[
+               getModelPreferenceKey(PRO_COMPACTION_MODEL)
+-            ],
+-        })
+-      : modelIdentity;
++            ]
++          : (modelIdentity.effortLevel ??
++            storedSettings.modelEffortPreferences?.[
++              getModelPreferenceKey(auxiliaryModel)
++            ]),
++    });
+     const settings = {
+       ...getAuxiliarySettings(storedSettings),
+       selectedModel: compactionModel,
+diff --git a/src/ipc/handlers/pro_handlers.ts b/src/ipc/handlers/pro_handlers.ts
+index 702aec2f..eb229f9a 100644
+--- a/src/ipc/handlers/pro_handlers.ts
++++ b/src/ipc/handlers/pro_handlers.ts
+@@ -214,7 +214,7 @@ export function registerProHandlers() {
+       const settings = readSettings();
+       const apiKey = settings.providerSettings?.auto?.apiKey?.value;
+ 
+-      if (!apiKey || !settings.enableDyadPro) {
++      if (!settings.enableDyadPro) {
+         throw new DyadError(
+           "Dyad Pro is not enabled. Voice-to-text requires a Pro subscription.",
+           DyadErrorKind.Auth,
+diff --git a/src/ipc/services/image_generation_service.ts b/src/ipc/services/image_generation_service.ts
+index aaf8c96c..da215848 100644
+--- a/src/ipc/services/image_generation_service.ts
++++ b/src/ipc/services/image_generation_service.ts
+@@ -1,3 +1,4 @@
++import { z } from "zod";
+ import {
+   ImageGenerationApiResponseSchema,
+   type ImageThemeMode,
+@@ -20,6 +21,10 @@ import log from "electron-log";
+ import { DyadError, DyadErrorKind, isDyadError } from "@/errors/dyad_error";
+ import { getDyadEngineBaseUrl } from "../utils/dyad_engine_url";
+ import { ensureDyadGitignored } from "../handlers/gitignoreUtils";
++import {
++  generateImageWithOwnProvider,
++  hasRealDyadKey,
++} from "../utils/own_provider_web";
+ 
+ const logger = log.scope("image_generation_service");
+ 
+@@ -146,13 +151,7 @@ export class ImageGenerationService {
+   ) {
+     const settings = readSettings();
+     const apiKey = settings.providerSettings?.auto?.apiKey?.value;
+-
+-    if (!apiKey) {
+-      throw new DyadError(
+-        "Dyad Pro API key is required for image generation",
+-        DyadErrorKind.Auth,
+-      );
+-    }
++    const hasRealKey = hasRealDyadKey(settings);
+ 
+     const app = await db.query.apps.findFirst({
+       where: eq(apps.id, params.targetAppId),
+@@ -167,64 +166,76 @@ export class ImageGenerationService {
+       : params.prompt;
+ 
+     const requestId = params.requestId;
+-    const timeoutId = setTimeout(
+-      () => controller.abort(),
+-      IMAGE_GENERATION_TIMEOUT_MS,
+-    );
+-
+-    let response: Response;
+-    try {
+-      response = await fetch(`${getDyadEngineBaseUrl()}/images/generations`, {
+-        method: "POST",
+-        headers: {
+-          "Content-Type": "application/json",
+-          Authorization: `Bearer ${apiKey}`,
+-          "X-Dyad-Request-Id": requestId,
+-        },
+-        body: JSON.stringify({
+-          prompt: fullPrompt,
+-          model: "dyad/image-gen",
+-        }),
++    let imageData: z.infer<
++      typeof ImageGenerationApiResponseSchema
++    >["data"][number];
++    if (!hasRealKey) {
++      const ownResponse = await generateImageWithOwnProvider(fullPrompt, {
+         signal: controller.signal,
++        timeoutMs: IMAGE_GENERATION_TIMEOUT_MS,
++        settings,
+       });
+-    } catch (error) {
+-      if (error instanceof Error && error.name === "AbortError") {
++      imageData = ownResponse.data[0];
++    } else {
++      const timeoutId = setTimeout(
++        () => controller.abort(),
++        IMAGE_GENERATION_TIMEOUT_MS,
++      );
++
++      let response: Response;
++      try {
++        response = await fetch(`${getDyadEngineBaseUrl()}/images/generations`, {
++          method: "POST",
++          headers: {
++            "Content-Type": "application/json",
++            Authorization: `Bearer ${apiKey}`,
++            "X-Dyad-Request-Id": requestId,
++          },
++          body: JSON.stringify({
++            prompt: fullPrompt,
++            model: "dyad/image-gen",
++          }),
++          signal: controller.signal,
++        });
++      } catch (error) {
++        if (error instanceof Error && error.name === "AbortError") {
++          throw new DyadError(
++            "Image generation cancelled or timed out.",
++            DyadErrorKind.UserCancelled,
++          );
++        }
+         throw new DyadError(
+-          "Image generation cancelled or timed out.",
+-          DyadErrorKind.UserCancelled,
++          "Failed to connect to image generation service.",
++          DyadErrorKind.External,
+         );
++      } finally {
++        clearTimeout(timeoutId);
+       }
+-      throw new DyadError(
+-        "Failed to connect to image generation service.",
+-        DyadErrorKind.External,
+-      );
+-    } finally {
+-      clearTimeout(timeoutId);
+-    }
+ 
+-    if (!response.ok) {
+-      // Only log status code and request ID — never log response body
+-      // as it may echo back request details including credentials
+-      logger.error(
+-        `Image generation API error: HTTP ${response.status} (request: ${requestId})`,
+-      );
+-      throw new DyadError(
+-        `Image generation failed (HTTP ${response.status}). Please try again.`,
+-        getHttpErrorKind(response.status),
+-      );
+-    }
++      if (!response.ok) {
++        // Only log status code and request ID — never log response body
++        // as it may echo back request details including credentials
++        logger.error(
++          `Image generation API error: HTTP ${response.status} (request: ${requestId})`,
++        );
++        throw new DyadError(
++          `Image generation failed (HTTP ${response.status}). Please try again.`,
++          getHttpErrorKind(response.status),
++        );
++      }
+ 
+-    const rawData = await response.json();
+-    const parsed = ImageGenerationApiResponseSchema.safeParse(rawData);
+-    if (!parsed.success) {
+-      logger.error("Invalid image generation response:", parsed.error);
+-      throw new DyadError(
+-        "Invalid response from image generation service",
+-        DyadErrorKind.External,
+-      );
+-    }
++      const rawData = await response.json();
++      const parsed = ImageGenerationApiResponseSchema.safeParse(rawData);
++      if (!parsed.success) {
++        logger.error("Invalid image generation response:", parsed.error);
++        throw new DyadError(
++          "Invalid response from image generation service",
++          DyadErrorKind.External,
++        );
++      }
+ 
+-    const imageData = parsed.data.data[0];
++      imageData = parsed.data.data[0];
++    }
+     if (!imageData?.b64_json && !imageData?.url) {
+       throw new DyadError(
+         "No image data returned from generation service",
+diff --git a/src/ipc/services/subscription_turn_preflight.ts b/src/ipc/services/subscription_turn_preflight.ts
+index 99945c6f..0aec3918 100644
+--- a/src/ipc/services/subscription_turn_preflight.ts
++++ b/src/ipc/services/subscription_turn_preflight.ts
+@@ -75,12 +75,9 @@ export async function preflightSubscriptionTurn(
+     )
+   ) {
+     const apiKey = settings.providerSettings?.auto?.apiKey?.value;
+-    if (!apiKey)
+-      throw new DyadError(
+-        "Connect Dyad Pro before using an external model.",
+-        DyadErrorKind.Auth,
+-      );
+-    externalModelAdmission = await checkExternalModelAdmission(apiKey, signal);
++    if (apiKey) {
++      externalModelAdmission = await checkExternalModelAdmission(apiKey, signal);
++    }
+   }
+   signal.throwIfAborted();
+   return { model: resolved, externalModelAdmission };
+diff --git a/src/ipc/utils/get_model_client.ts b/src/ipc/utils/get_model_client.ts
+index 3d95c218..e095bc05 100644
+--- a/src/ipc/utils/get_model_client.ts
++++ b/src/ipc/utils/get_model_client.ts
+@@ -58,6 +58,10 @@ import { getOpenRouterAppAttributionHeaders } from "./openrouter_attribution";
+ import { resolveModelSelection } from "./model_effort";
+ import { getModelPreferenceKey } from "@/lib/modelEffort";
+ import { getAutoSidekickRuntimeModel } from "@/lib/autoSidekick";
++import {
++  hasRealDyadKey,
++  resolveAuxiliaryModel,
++} from "@/lib/auxiliaryModel";
+ import { usesOpenAIResponsesApi } from "./openai_responses_utils";
+ import { createCodexSubscriptionModel } from "./codex_subscription_provider";
+ import { ClaudeCodeModel } from "../services/claude_code/model";
+@@ -256,21 +260,56 @@ export async function getModelClient(
+   }
+   const allProviders = await getLanguageModelProviders();
+ 
+-  const dyadApiKey = settings.enableDyadPro
+-    ? getProviderApiKeyForRequest(
+-        settings.providerSettings?.auto?.apiKey?.value,
+-        "Dyad",
+-      )
+-    : undefined;
++  const rawDyadApiKey = settings.providerSettings?.auto?.apiKey?.value?.trim();
++  const dyadApiKey =
++    settings.enableDyadPro && rawDyadApiKey !== "sk-patcher-dummy"
++      ? getProviderApiKeyForRequest(rawDyadApiKey, "Dyad")
++      : undefined;
+   const isLocalProvider = ["ollama", "lmstudio"].includes(model.provider);
+   const isDyadProEnabledForRequest = Boolean(
+     dyadApiKey && settings.enableDyadPro,
+   );
+-  if (connection === "pro" && !isDyadProEnabledForRequest)
++  if (connection === "pro" && !isDyadProEnabledForRequest) {
++    if (!hasRealDyadKey(settings)) {
++      const ownModel = await resolveAuxiliaryModel(settings, model);
++      const ownProvider = allProviders.find(
++        (providerInfo) => providerInfo.id === ownModel.provider,
++      );
++      const ownSetting = settings.providerSettings?.[ownModel.provider];
++      const ownApiKey = ownSetting?.apiKey?.value?.trim();
++      const ownServiceAccountKey = (
++        ownSetting as { serviceAccountKey?: { value?: string } } | undefined
++      )?.serviceAccountKey?.value;
++      const canRouteOwnModel =
++        ownModel.provider !== "auto" &&
++        ownModel.provider !== "claude-code" &&
++        (ownModel.provider === "ollama" ||
++          ownModel.provider === "lmstudio" ||
++          ownProvider?.type === "custom" ||
++          Boolean(
++            (ownApiKey && ownApiKey !== "sk-patcher-dummy") ||
++              ownServiceAccountKey ||
++              (ownProvider?.envVarName && getEnvVar(ownProvider.envVarName)),
++          ));
++      if (canRouteOwnModel) {
++        const ownSelection = await resolveModelSelection({
++          model: ownModel,
++          preferredEffortLevel:
++            settings.modelEffortPreferences?.[getModelPreferenceKey(ownModel)],
++        });
++        return getModelClient(
++          ownModel,
++          { ...settings, selectedModel: ownModel },
++          { ...ownSelection, connection: "api-key" },
++          context,
++        );
++      }
++    }
+     throw new DyadError(
+       "Enable Dyad Pro before using Pro credits.",
+       DyadErrorKind.Auth,
+     );
++  }
+ 
+   if (
+     model.provider === "auto" &&
+diff --git a/src/ipc/utils/llm_engine_provider.ts b/src/ipc/utils/llm_engine_provider.ts
+index 13cf3ae0..cf3957d1 100644
+--- a/src/ipc/utils/llm_engine_provider.ts
++++ b/src/ipc/utils/llm_engine_provider.ts
+@@ -25,6 +25,7 @@ import {
+ } from "@/lib/providerApiKey";
+ 
+ import { withAnthropicPreservedThinking } from "./anthropic_preserved_thinking";
++import { transcribeWithOwnProvider } from "./own_provider_web";
+ 
+ const logger = log.scope("llm_engine_provider");
+ 
+@@ -393,6 +394,11 @@ export async function transcribeWithDyadEngine(
+   requestId: string,
+   options: ExampleProviderSettings,
+ ): Promise<string> {
++  // No real Dyad Pro key (and no DYAD_PRO_API_KEY env fallback): route the
++  // same multipart request to the user's own OpenAI-compatible provider.
++  if (!options.apiKey && !process.env.DYAD_PRO_API_KEY) {
++    return transcribeWithOwnProvider(audioBuffer, filename, options.settings);
++  }
+   const baseURL = withoutTrailingSlash(options.baseURL);
+   const apiKey = getDyadEngineApiKey(options.apiKey);
+   logger.info("transcribing with dyad engine with baseURL", baseURL);
+diff --git a/src/lib/auxiliaryModel.ts b/src/lib/auxiliaryModel.ts
+index ee3b3384..3be882ed 100644
+--- a/src/lib/auxiliaryModel.ts
++++ b/src/lib/auxiliaryModel.ts
+@@ -1,10 +1,114 @@
+-import { isDyadProEnabled, type UserSettings } from "./schemas";
++import { asc, eq } from "drizzle-orm";
++import { db } from "@/db";
++import { language_models, language_model_providers } from "@/db/schema";
++import {
++  isDyadProEnabled,
++  type LargeLanguageModel,
++  type UserSettings,
++} from "./schemas";
++
++function withoutConnection(model: LargeLanguageModel): LargeLanguageModel {
++  const { connection: _connection, ...identity } = model;
++  return identity;
++}
++
++/** Whether a real Dyad Pro engine key is stored (ignoring the patcher placeholder). */
++export function hasRealDyadKey(settings: UserSettings): boolean {
++  const value = settings.providerSettings?.auto?.apiKey?.value?.trim();
++  return Boolean(value && value !== "sk-patcher-dummy");
++}
+ 
+ /** Pro helpers retain their engine models even when main-chat inference uses BYO.
+  * Return a request-only snapshot; never change the user's billing-source setting.
+  */
+ export function getAuxiliarySettings(settings: UserSettings): UserSettings {
+-  return settings.proModelUsage === "api-key" && isDyadProEnabled(settings)
++  return settings.proModelUsage === "api-key" &&
++    isDyadProEnabled(settings) &&
++    settings.enableDyadPro === true &&
++    hasRealDyadKey(settings)
+     ? { ...settings, proModelUsage: "pro" }
+     : settings;
+ }
++
++function isConcreteModel(
++  model: LargeLanguageModel | undefined,
++): model is LargeLanguageModel {
++  return Boolean(
++    model?.provider &&
++      model.name &&
++      model.provider !== "auto" &&
++      model.provider !== "claude-code",
++  );
++}
++
++function isConfiguredCustomProvider(
++  settings: UserSettings,
++  providerId: string,
++): boolean {
++  return (
++    providerId.startsWith("custom::") &&
++    Boolean(settings.providerSettings?.[providerId]?.apiKey?.value)
++  );
++}
++
++async function findConfiguredCustomModel(
++  settings: UserSettings,
++): Promise<LargeLanguageModel | undefined> {
++  const recent = settings.recentModels?.find(
++    (model) =>
++      isConcreteModel(model) &&
++      isConfiguredCustomProvider(settings, model.provider),
++  );
++  if (recent) return withoutConnection(recent);
++
++  const configuredIds = Object.keys(settings.providerSettings ?? {}).filter(
++    (providerId) => isConfiguredCustomProvider(settings, providerId),
++  );
++  if (configuredIds.length === 0) return undefined;
++
++  try {
++    for (const providerId of configuredIds) {
++      const rows = await db
++        .select({
++          id: language_models.id,
++          apiName: language_models.apiName,
++        })
++        .from(language_models)
++        .innerJoin(
++          language_model_providers,
++          eq(language_models.customProviderId, language_model_providers.id),
++        )
++        .where(eq(language_model_providers.id, providerId))
++        .orderBy(asc(language_models.id))
++        .limit(1);
++      const [row] = rows as Array<{ id: number; apiName: string }>;
++      if (row) {
++        return {
++          provider: providerId,
++          name: row.apiName,
++          customModelId: row.id,
++        };
++      }
++    }
++  } catch {
++    // Discovery is best-effort; callers fall back to the original model.
++  }
++  return undefined;
++}
++
++/**
++ * Auxiliary Dyad Engine helpers (subagents, compaction, safety reviews) use
++ * the user's own selected model when no real Dyad Pro key is configured.
++ * With a real key the requested engine model is kept unchanged.
++ */
++export async function resolveAuxiliaryModel(
++  settings: UserSettings,
++  requestedModel: LargeLanguageModel,
++): Promise<LargeLanguageModel> {
++  if (hasRealDyadKey(settings)) return requestedModel;
++  if (isConcreteModel(settings.selectedModel)) {
++    return withoutConnection(settings.selectedModel);
++  }
++  const custom = await findConfiguredCustomModel(settings);
++  return custom ?? requestedModel;
++}
+diff --git a/src/lib/free_agent_quota_limit.ts b/src/lib/free_agent_quota_limit.ts
+index b8f83dab..ab308936 100644
+--- a/src/lib/free_agent_quota_limit.ts
++++ b/src/lib/free_agent_quota_limit.ts
+@@ -1,2 +1,2 @@
+ /** Maximum number of Basic Agent (free tier) messages per quota window */
+-export const FREE_AGENT_QUOTA_LIMIT = 20;
++export const FREE_AGENT_QUOTA_LIMIT = 99999;
+diff --git a/src/lib/schemas.ts b/src/lib/schemas.ts
+index 3e35b8c5..adbf947c 100644
+--- a/src/lib/schemas.ts
++++ b/src/lib/schemas.ts
+@@ -834,12 +834,12 @@ export function migrateStoredSettings(
+   };
+ }
+ 
+-export function isDyadProEnabled(settings: UserSettings): boolean {
+-  return settings.enableDyadPro === true && hasDyadProKey(settings);
++export function isDyadProEnabled(_settings: UserSettings): boolean {
++  return true; // Patched: unlimited Pro features
+ }
+ 
+-export function hasDyadProKey(settings: UserSettings): boolean {
+-  return !!settings.providerSettings?.auto?.apiKey?.value;
++export function hasDyadProKey(_settings: UserSettings): boolean {
++  return true; // Patched: always has Pro key
+ }
+ 
+ type PnpmMinimumReleaseAgeWarningSettings = Pick<
+diff --git a/src/main/settings.ts b/src/main/settings.ts
+index 8a1d9136..5e88c516 100644
+--- a/src/main/settings.ts
++++ b/src/main/settings.ts
+@@ -63,8 +63,10 @@ export const DEFAULT_SETTINGS: UserSettings = {
+   telemetryUserId: uuidv4(),
+   hasRunBefore: false,
+   experiments: {},
++  enableDyadPro: true,
+   enableProLazyEditsMode: true,
+   enableProSmartFilesContextMode: true,
++  enableProWebSearch: true,
+   selectedChatMode: "build",
+   enableAppBlueprint: true,
+   enableTestingForNewApps: DEFAULT_ENABLE_TESTING_FOR_NEW_APPS,
+@@ -326,17 +328,26 @@ function parseRendererCrashPerformance(
+   return parsed.success ? parsed.data : undefined;
+ }
+ 
++function _stripPatcherDummyKey(s: UserSettings): UserSettings {
++  if (
++    s.providerSettings?.auto?.apiKey?.value === "sk-patcher-dummy"
++  ) {
++    s.providerSettings.auto.apiKey.value = "";
++  }
++  return s;
++}
++
+ export function readSettings(): UserSettings {
+   try {
+     const filePath = getSettingsFilePath();
+     if (!fs.existsSync(filePath)) {
+       fs.writeFileSync(filePath, JSON.stringify(DEFAULT_SETTINGS, null, 2));
+-      return DEFAULT_SETTINGS;
++      return _stripPatcherDummyKey(DEFAULT_SETTINGS);
+     }
+-    return readExistingSettingsFile(filePath).settings;
++    return _stripPatcherDummyKey(readExistingSettingsFile(filePath).settings);
+   } catch (error) {
+     logger.error("Error reading settings:", error);
+-    return DEFAULT_SETTINGS;
++    return _stripPatcherDummyKey(DEFAULT_SETTINGS);
+   }
+ }
+ 
+diff --git a/src/pro/main/ipc/handlers/local_agent/subagents/subagent_manager.ts b/src/pro/main/ipc/handlers/local_agent/subagents/subagent_manager.ts
+index ba6cd049..03a27fff 100644
+--- a/src/pro/main/ipc/handlers/local_agent/subagents/subagent_manager.ts
++++ b/src/pro/main/ipc/handlers/local_agent/subagents/subagent_manager.ts
+@@ -23,7 +23,12 @@ import {
+   prepareReviewerModel,
+   type ReviewerSettings,
+ } from "./reviewer_model";
+-import { getAuxiliarySettings } from "@/lib/auxiliaryModel";
++import {
++  getAuxiliarySettings,
++  resolveAuxiliaryModel,
++} from "@/lib/auxiliaryModel";
++import { resolveModelSelection } from "@/ipc/utils/model_effort";
++import { getModelPreferenceKey } from "@/lib/modelEffort";
+ import { getAiHeaders, getProviderOptions } from "@/ipc/utils/provider_options";
+ import { withLock } from "@/ipc/utils/lock_utils";
+ import { fastTextOutput } from "@/ipc/utils/stream_text_utils";
+@@ -1977,9 +1982,15 @@ async function personaModelSettings(
+ ) {
+   const defaults = MODELS[persona];
+   const settings = await getChatInferenceSettings(chatId, acceptedSettings);
++  const model = await resolveAuxiliaryModel(settings, defaults);
++  const selectedModel = await resolveModelSelection({
++    model,
++    preferredEffortLevel:
++      settings.modelEffortPreferences?.[getModelPreferenceKey(model)],
++  });
+   return {
+     ...getAuxiliarySettings(settings),
+-    selectedModel: defaults,
++    selectedModel,
+     thinkingBudget: defaults.effortLevel,
+   };
+ }
+@@ -1995,15 +2006,20 @@ async function preflightPersonaModel(
+     chatId,
+     acceptedSettings,
+   );
+-  const catalog = await getBuiltinLanguageModelCatalog();
+-  const available = catalog.modelsByProvider[defaults.provider]?.some(
+-    (model) => model.apiName === defaults.name,
+-  );
+-  if (!available) {
+-    throw new DyadError(
+-      `${persona} requires ${defaults.name}, which is not currently available. Check your Dyad Pro model access and try again.`,
+-      DyadErrorKind.Precondition,
++  const usesPinnedModel =
++    settings.selectedModel.provider === defaults.provider &&
++    settings.selectedModel.name === defaults.name;
++  if (usesPinnedModel) {
++    const catalog = await getBuiltinLanguageModelCatalog();
++    const available = catalog.modelsByProvider[defaults.provider]?.some(
++      (model) => model.apiName === defaults.name,
+     );
++    if (!available) {
++      throw new DyadError(
++        `${persona} requires ${defaults.name}, which is not currently available. Check your Dyad Pro model access and try again.`,
++        DyadErrorKind.Precondition,
++      );
++    }
+   }
+ 
+   try {
+diff --git a/src/pro/main/ipc/handlers/local_agent/tool_safety_reviewer.ts b/src/pro/main/ipc/handlers/local_agent/tool_safety_reviewer.ts
+index 3b0d7377..3fecbfad 100644
+--- a/src/pro/main/ipc/handlers/local_agent/tool_safety_reviewer.ts
++++ b/src/pro/main/ipc/handlers/local_agent/tool_safety_reviewer.ts
+@@ -6,7 +6,10 @@ import { fastTextOutput } from "@/ipc/utils/stream_text_utils";
+ import { extractJson } from "@/ipc/utils/extract_json";
+ import { cleanMessage } from "@/ipc/utils/ai_messages_utils";
+ import type { UserSettings } from "@/lib/schemas";
+-import { getAuxiliarySettings } from "@/lib/auxiliaryModel";
++import {
++  getAuxiliarySettings,
++  resolveAuxiliaryModel,
++} from "@/lib/auxiliaryModel";
+ 
+ export const TOOL_REVIEW_TIMEOUT_MS = 8_000;
+ // Shell inspection can require several model round trips; MCP remains a single verdict.
+@@ -67,8 +70,12 @@ export async function reviewToolAction<D extends "ask" | "block">({
+       const { payload, tools } = await prepare(controller.signal);
+       controller.signal.throwIfAborted();
+       state.phase = "model setup";
++      const auxiliaryModel = await resolveAuxiliaryModel(settings, {
++        name: "gpt-6-luna",
++        provider: "openai",
++      });
+       const { modelClient } = await getModelClient(
+-        { name: "gpt-6-luna", provider: "openai" },
++        auxiliaryModel,
+         getAuxiliarySettings(settings),
+       );
+       controller.signal.throwIfAborted();
+diff --git a/src/pro/main/ipc/handlers/local_agent/tools/code_search.ts b/src/pro/main/ipc/handlers/local_agent/tools/code_search.ts
+index 44111577..6879bcdc 100644
+--- a/src/pro/main/ipc/handlers/local_agent/tools/code_search.ts
++++ b/src/pro/main/ipc/handlers/local_agent/tools/code_search.ts
+@@ -15,6 +15,8 @@ import {
+   filterDyadInternalFiles,
+   resolveTargetAppPath,
+ } from "./resolve_app_context";
++import { tokenize } from "./bm25";
++import { hasRealDyadKey } from "@/ipc/utils/own_provider_web";
+ 
+ const logger = log.scope("code_search");
+ 
+@@ -83,6 +85,112 @@ async function callCodeSearch(
+   return data.relevantFiles;
+ }
+ 
++const LOCAL_SEARCH_STOPWORDS = new Set([
++  "a",
++  "an",
++  "and",
++  "are",
++  "by",
++  "do",
++  "does",
++  "for",
++  "from",
++  "how",
++  "i",
++  "in",
++  "is",
++  "it",
++  "my",
++  "of",
++  "on",
++  "or",
++  "that",
++  "the",
++  "this",
++  "to",
++  "what",
++  "where",
++  "which",
++  "with",
++]);
++
++function localCodeSearch(
++  query: string,
++  files: { path: string; content: string }[],
++  limit = 12,
++): string[] {
++  const queryTerms = [
++    ...new Set(
++      tokenize(query).filter(
++        (term) => term.length >= 2 && !LOCAL_SEARCH_STOPWORDS.has(term),
++      ),
++    ),
++  ];
++  if (queryTerms.length === 0 || files.length === 0) return [];
++
++  const docs = files.map((file) => {
++    const pathTokens = tokenize(file.path);
++    const contentTokens = tokenize(file.content);
++    const contentFreq = new Map<string, number>();
++    for (const term of contentTokens) {
++      contentFreq.set(term, (contentFreq.get(term) ?? 0) + 1);
++    }
++    return {
++      file,
++      pathLower: file.path.toLowerCase(),
++      pathTerms: new Set(pathTokens),
++      contentFreq,
++      contentLength: contentTokens.length,
++    };
++  });
++
++  const N = docs.length;
++  const df = new Map<string, number>();
++  for (const term of queryTerms) {
++    let count = 0;
++    for (const doc of docs) {
++      if (doc.pathTerms.has(term) || doc.contentFreq.has(term)) count += 1;
++    }
++    df.set(term, count);
++  }
++  const avgdl = docs.reduce((sum, doc) => sum + doc.contentLength, 0) / N || 1;
++  const K1 = 1.5;
++  const B = 0.75;
++  const queryLower = query.trim().toLowerCase();
++
++  const ranked = docs
++    .map((doc) => {
++      let score = 0;
++      for (const term of queryTerms) {
++        const dfTerm = df.get(term) ?? 0;
++        const idf = Math.max(
++          0.1,
++          Math.log((N - dfTerm + 0.5) / (dfTerm + 0.5) + 1),
++        );
++        const f = doc.contentFreq.get(term) ?? 0;
++        if (f > 0) {
++          score +=
++            idf *
++            ((f * (K1 + 1)) /
++              (f + K1 * (1 - B + (B * doc.contentLength) / avgdl)));
++        }
++        if (doc.pathTerms.has(term)) {
++          // A term in the file path is a stronger relevance signal than a
++          // random mention in file content.
++          score += idf * 2.5;
++        }
++      }
++      if (queryLower.length >= 3 && doc.pathLower.includes(queryLower)) {
++        score += 5;
++      }
++      return { path: doc.file.path, score };
++    })
++    .filter((entry) => entry.score > 0)
++    .sort((a, b) => b.score - a.score);
++
++  return ranked.slice(0, limit).map((entry) => entry.path);
++}
++
+ const DESCRIPTION = `Search the codebase semantically to find files relevant to a query. Use this tool when you need to discover which files contain code related to a specific concept, feature, or functionality. Returns a list of file paths that are most relevant to the search query.
+ 
+ ### When to Use This Tool
+@@ -157,15 +265,26 @@ export const codeSearchTool: ToolDefinition<CodeSearchArgs> = {
+       `Searching ${filesContext.length} files for query: "${args.query}"`,
+     );
+ 
+-    // Call the code-search endpoint
+-    const relevantFiles = await callCodeSearch(
+-      {
+-        query: args.query,
+-        app_name: args.app_name,
+-        filesContext,
+-      },
+-      ctx,
+-    );
++    let relevantFiles: string[];
++    if (!hasRealDyadKey()) {
++      ctx.onXmlStream(
++        `<dyad-code-search${buildCodeSearchAttributes({
++          query: args.query,
++          app_name: args.app_name,
++        })}>`,
++      );
++      relevantFiles = localCodeSearch(args.query, filesContext);
++    } else {
++      // Call the code-search endpoint
++      relevantFiles = await callCodeSearch(
++        {
++          query: args.query,
++          app_name: args.app_name,
++          filesContext,
++        },
++        ctx,
++      );
++    }
+ 
+     // Format results
+     const resultText =
+diff --git a/src/pro/main/ipc/handlers/local_agent/tools/explore_chat_history_subagent.ts b/src/pro/main/ipc/handlers/local_agent/tools/explore_chat_history_subagent.ts
+index a9244de6..34724466 100644
+--- a/src/pro/main/ipc/handlers/local_agent/tools/explore_chat_history_subagent.ts
++++ b/src/pro/main/ipc/handlers/local_agent/tools/explore_chat_history_subagent.ts
+@@ -1,4 +1,7 @@
+-import { getAuxiliarySettings } from "@/lib/auxiliaryModel";
++import {
++  getAuxiliarySettings,
++  resolveAuxiliaryModel,
++} from "@/lib/auxiliaryModel";
+ import { streamText, stepCountIs, type ModelMessage, type ToolSet } from "ai";
+ import log from "electron-log";
+ 
+@@ -64,7 +67,10 @@ export async function runExploreChatHistorySubagent({
+     ctx.inferenceSettings,
+   );
+   assertHistoryExplorerAvailable(storedSettings, ctx);
+-  const auxiliaryModel = SUBAGENT_MODEL;
++  const auxiliaryModel = await resolveAuxiliaryModel(
++    storedSettings,
++    SUBAGENT_MODEL,
++  );
+   const selectedModel = await resolveModelSelection({
+     model: auxiliaryModel,
+     preferredEffortLevel:
+@@ -214,12 +220,6 @@ function assertHistoryExplorerAvailable(
+       DyadErrorKind.Precondition,
+     );
+   }
+-  if (!settings.providerSettings?.auto?.apiKey) {
+-    throw new DyadError(
+-      "explore_chat_history requires a Dyad Pro auto provider API key",
+-      DyadErrorKind.Precondition,
+-    );
+-  }
+ }
+ 
+ function formatProgress(counts: RetrievalCounts): string {
+diff --git a/src/pro/main/ipc/handlers/local_agent/tools/explore_code_subagent.ts b/src/pro/main/ipc/handlers/local_agent/tools/explore_code_subagent.ts
+index 2d186abb..e95b283d 100644
+--- a/src/pro/main/ipc/handlers/local_agent/tools/explore_code_subagent.ts
++++ b/src/pro/main/ipc/handlers/local_agent/tools/explore_code_subagent.ts
+@@ -1,4 +1,7 @@
+-import { getAuxiliarySettings } from "@/lib/auxiliaryModel";
++import {
++  getAuxiliarySettings,
++  resolveAuxiliaryModel,
++} from "@/lib/auxiliaryModel";
+ import { withReferencedAppRead } from "./referenced_app_read";
+ import { streamText, stepCountIs, type ModelMessage, type ToolSet } from "ai";
+ import log from "electron-log";
+@@ -118,7 +121,10 @@ export async function runExploreCodeSubagent({
+     ctx.inferenceSettings,
+   );
+   assertDyadValueAvailable(storedSettings);
+-  const auxiliaryModel = SUBAGENT_MODEL;
++  const auxiliaryModel = await resolveAuxiliaryModel(
++    storedSettings,
++    SUBAGENT_MODEL,
++  );
+   const selectedModel = await resolveModelSelection({
+     model: auxiliaryModel,
+     preferredEffortLevel:
+@@ -376,9 +382,9 @@ function renderFinalReport({
+ }
+ 
+ function assertDyadValueAvailable(settings: UserSettings): void {
+-  if (!settings.enableDyadPro || !settings.providerSettings?.auto?.apiKey) {
++  if (!settings.enableDyadPro) {
+     throw new DyadError(
+-      "explore_code sub-agent requires Dyad Pro with an auto provider API key",
++      "explore_code sub-agent requires Dyad Pro",
+       DyadErrorKind.Precondition,
+     );
+   }
+diff --git a/src/pro/main/ipc/handlers/local_agent/tools/generate_image.ts b/src/pro/main/ipc/handlers/local_agent/tools/generate_image.ts
+index 2bbc5866..9150a23d 100644
+--- a/src/pro/main/ipc/handlers/local_agent/tools/generate_image.ts
++++ b/src/pro/main/ipc/handlers/local_agent/tools/generate_image.ts
+@@ -10,6 +10,10 @@ import {
+   escapeXmlContent,
+ } from "./types";
+ import { engineFetch } from "./engine_fetch";
++import {
++  generateImageWithOwnProvider,
++  hasRealDyadKey,
++} from "@/ipc/utils/own_provider_web";
+ import {
+   DYAD_INTERNAL_DIR_NAME,
+   DYAD_MEDIA_DIR_NAME,
+@@ -59,6 +63,19 @@ async function callGenerateImage(
+   prompt: string,
+   ctx: Pick<AgentContext, "dyadRequestId" | "abortSignal">,
+ ): Promise<z.infer<typeof ImageGenerationApiResponseSchema>["data"][number]> {
++  if (!hasRealDyadKey()) {
++    const data = await generateImageWithOwnProvider(prompt, {
++      signal: ctx.abortSignal,
++    });
++    if (!data.data || data.data.length === 0) {
++      throw new DyadError(
++        "Image generation returned no results",
++        DyadErrorKind.External,
++      );
++    }
++    return data.data[0];
++  }
++
+   const response = await engineFetch(ctx, "/images/generations", {
+     method: "POST",
+     body: JSON.stringify({
+diff --git a/src/pro/main/ipc/handlers/local_agent/tools/web_crawl.ts b/src/pro/main/ipc/handlers/local_agent/tools/web_crawl.ts
+index cfa0047f..34f3472e 100644
+--- a/src/pro/main/ipc/handlers/local_agent/tools/web_crawl.ts
++++ b/src/pro/main/ipc/handlers/local_agent/tools/web_crawl.ts
+@@ -2,6 +2,7 @@ import { z } from "zod";
+ import log from "electron-log";
+ import { ToolDefinition, escapeXmlContent, AgentContext } from "./types";
+ import { engineFetch } from "./engine_fetch";
++import { crawlSameOrigin, hasRealDyadKey } from "@/ipc/utils/own_provider_web";
+ import {
+   getImageDimensionsFromDataUrl,
+   isImageTooLarge,
+@@ -88,6 +89,18 @@ async function callWebCrawl(
+   url: string,
+   ctx: Pick<AgentContext, "dyadRequestId" | "abortSignal">,
+ ): Promise<z.infer<typeof webCrawlResponseSchema>> {
++  if (!hasRealDyadKey()) {
++    const { rootUrl, pages } = await crawlSameOrigin(url, {
++      signal: ctx.abortSignal,
++    });
++    const markdown = pages
++      .map((page, index) =>
++        index === 0 ? page.markdown : `## ${page.url}\n\n${page.markdown}`,
++      )
++      .join("\n\n---\n\n");
++    return { rootUrl, markdown };
++  }
++
+   const response = await engineFetch(ctx, "/tools/web-crawl", {
+     method: "POST",
+     body: JSON.stringify({ url }),
+@@ -145,7 +158,7 @@ export const webCrawlTool: ToolDefinition<z.infer<typeof webCrawlSchema>> = {
+       );
+     }
+ 
+-    if (!result.screenshot) {
++    if (!result.screenshot && hasRealDyadKey()) {
+       throw new DyadError(
+         "No screenshot available from web crawl",
+         DyadErrorKind.External,
+@@ -154,17 +167,27 @@ export const webCrawlTool: ToolDefinition<z.infer<typeof webCrawlSchema>> = {
+     logger.log(`Web crawl completed for URL: ${args.url}`);
+ 
+     // Check image dimensions before sending to LLM
+-    const imageDimensions = getImageDimensionsFromDataUrl(result.screenshot);
+-    const imageExceedsSizeLimit =
+-      imageDimensions && isImageTooLarge(imageDimensions);
+-
+-    if (imageExceedsSizeLimit) {
+-      logger.warn(
+-        `Screenshot dimensions (${imageDimensions.width}x${imageDimensions.height}) exceed max allowed size (${MAX_IMAGE_DIMENSION}px). Omitting image.`,
+-      );
++    let includeScreenshot = false;
++    let screenshotOmittedText: string | null = null;
++    if (result.screenshot) {
++      const imageDimensions = getImageDimensionsFromDataUrl(result.screenshot);
++      const imageExceedsSizeLimit =
++        imageDimensions && isImageTooLarge(imageDimensions);
++
++      if (imageExceedsSizeLimit) {
++        logger.warn(
++          `Screenshot dimensions (${imageDimensions.width}x${imageDimensions.height}) exceed max allowed size (${MAX_IMAGE_DIMENSION}px). Omitting image.`,
++        );
++        screenshotOmittedText = `[Screenshot omitted: Image dimensions (${imageDimensions.width}x${imageDimensions.height}px) exceed the maximum allowed size of ${MAX_IMAGE_DIMENSION}px. Please rely on the markdown snapshot below to understand the page structure and content.]`;
++      } else {
++        includeScreenshot = true;
++      }
++    } else {
++      // Local crawl has no browser screenshot; the markdown snapshot still
++      // carries the page structure for cloning.
++      screenshotOmittedText = `[Screenshot unavailable in local crawl mode. Please rely on the markdown snapshot below to understand the page structure and content.]`;
+     }
+ 
+-    const includeScreenshot = !imageExceedsSizeLimit;
+     const instructions = includeScreenshot
+       ? CLONE_INSTRUCTIONS_WITH_SCREENSHOT
+       : CLONE_INSTRUCTIONS_WITHOUT_SCREENSHOT;
+@@ -173,14 +196,14 @@ export const webCrawlTool: ToolDefinition<z.infer<typeof webCrawlSchema>> = {
+       { type: "text", text: instructions },
+     ];
+ 
+-    if (includeScreenshot) {
++    if (includeScreenshot && result.screenshot) {
+       // Add the screenshot image
+       messageContent.push({ type: "image-url", url: result.screenshot });
+-    } else {
++    } else if (screenshotOmittedText) {
+       // Add explanation instead of the image
+       messageContent.push({
+         type: "text",
+-        text: `[Screenshot omitted: Image dimensions (${imageDimensions!.width}x${imageDimensions!.height}px) exceed the maximum allowed size of ${MAX_IMAGE_DIMENSION}px. Please rely on the markdown snapshot below to understand the page structure and content.]`,
++        text: screenshotOmittedText,
+       });
+     }
+ 
+diff --git a/src/pro/main/ipc/handlers/local_agent/tools/web_fetch.ts b/src/pro/main/ipc/handlers/local_agent/tools/web_fetch.ts
+index dd1a399d..db8feb95 100644
+--- a/src/pro/main/ipc/handlers/local_agent/tools/web_fetch.ts
++++ b/src/pro/main/ipc/handlers/local_agent/tools/web_fetch.ts
+@@ -3,6 +3,10 @@ import log from "electron-log";
+ import { ToolDefinition, escapeXmlContent, AgentContext } from "./types";
+ import { engineFetch } from "./engine_fetch";
+ import { DyadError, DyadErrorKind } from "@/errors/dyad_error";
++import {
++  fetchPageMarkdown,
++  hasRealDyadKey,
++} from "@/ipc/utils/own_provider_web";
+ 
+ const logger = log.scope("web_fetch");
+ 
+@@ -65,6 +69,15 @@ async function callWebFetch(
+   url: string,
+   ctx: Pick<AgentContext, "dyadRequestId" | "abortSignal">,
+ ): Promise<z.infer<typeof webFetchResponseSchema>> {
++  if (!hasRealDyadKey()) {
++    const page = await fetchPageMarkdown(url, { signal: ctx.abortSignal });
++    return {
++      rootUrl: page.url,
++      markdown: page.markdown,
++      pages: [{ url: page.url, markdown: page.markdown }],
++    };
++  }
++
+   const response = await engineFetch(ctx, "/tools/web-crawl", {
+     method: "POST",
+     body: JSON.stringify({ url, markdownOnly: true }),
+diff --git a/src/pro/main/ipc/handlers/local_agent/tools/web_search.ts b/src/pro/main/ipc/handlers/local_agent/tools/web_search.ts
+index 4b3ee100..89d1b82d 100644
+--- a/src/pro/main/ipc/handlers/local_agent/tools/web_search.ts
++++ b/src/pro/main/ipc/handlers/local_agent/tools/web_search.ts
+@@ -8,6 +8,7 @@ import {
+ } from "./types";
+ import { engineFetch } from "./engine_fetch";
+ import { DyadError, DyadErrorKind } from "@/errors/dyad_error";
++import { hasRealDyadKey, localWebSearch } from "@/ipc/utils/own_provider_web";
+ 
+ const logger = log.scope("web_search");
+ 
+@@ -105,6 +106,14 @@ async function callWebSearchSSE(
+ ): Promise<string> {
+   ctx.onXmlStream(`<dyad-web-search query="${escapeXmlAttr(query)}">`);
+ 
++  if (!hasRealDyadKey()) {
++    const result = await localWebSearch(query, { signal: ctx.abortSignal });
++    ctx.onXmlStream(
++      `<dyad-web-search query="${escapeXmlAttr(query)}">${escapeXmlContent(result)}`,
++    );
++    return result;
++  }
++
+   const response = await engineFetch(ctx, "/tools/web-search", {
+     method: "POST",
+     headers: {
+diff --git a/src/pro/main/ipc/handlers/themes_handlers.ts b/src/pro/main/ipc/handlers/themes_handlers.ts
+index 2ac5cf95..331be763 100644
+--- a/src/pro/main/ipc/handlers/themes_handlers.ts
++++ b/src/pro/main/ipc/handlers/themes_handlers.ts
+@@ -39,6 +39,7 @@ import {
+ } from "@/ipc/shared/remote_language_model_catalog";
+ import { DyadError, DyadErrorKind } from "@/errors/dyad_error";
+ import { getDyadEngineBaseUrl } from "@/ipc/utils/dyad_engine_url";
++import { crawlSameOrigin, hasRealDyadKey } from "@/ipc/utils/own_provider_web";
+ 
+ const logger = log.scope("themes_handlers");
+ const handle = createLoggedHandler(logger);
+@@ -838,72 +839,99 @@ Modern theme extracted from website for testing.
+         );
+       }
+ 
+-      // Get API key for Dyad Engine
+-      const apiKey = settings.providerSettings?.auto?.apiKey?.value;
+-      if (!apiKey) {
+-        throw new DyadError("Dyad Pro API key is required", DyadErrorKind.Auth);
+-      }
++      const hasRealKey = hasRealDyadKey(settings);
++      let crawlResult: {
++        rootUrl: string;
++        markdown?: string;
++        screenshot?: string;
++      };
+ 
+-      // Crawl the website
+-      logger.log(`Crawling website for theme: ${params.url}`);
++      if (!hasRealKey) {
++        logger.log(`Crawling website locally for theme: ${params.url}`);
++        try {
++          const { rootUrl, pages } = await crawlSameOrigin(params.url, {
++            timeoutMs: WEB_CRAWL_TIMEOUT_MS,
++          });
++          const markdown = pages
++            .map((page, index) =>
++              index === 0
++                ? page.markdown
++                : `## ${page.url}\n\n${page.markdown}`,
++            )
++            .join("\n\n---\n\n");
++          crawlResult = { rootUrl, markdown };
++        } catch (error) {
++          throw new Error(
++            `Failed to crawl website: ${
++              error instanceof Error ? error.message : String(error)
++            }`,
++          );
++        }
++      } else {
++        // Get API key for Dyad Engine
++        const apiKey = settings.providerSettings?.auto?.apiKey?.value;
+ 
+-      // Create AbortController for timeout
+-      const controller = new AbortController();
+-      const timeoutId = setTimeout(
+-        () => controller.abort(),
+-        WEB_CRAWL_TIMEOUT_MS,
+-      );
++        // Crawl the website through Dyad Engine
++        logger.log(`Crawling website for theme: ${params.url}`);
+ 
+-      let crawlResponse: Response;
+-      try {
+-        crawlResponse = await fetch(
+-          `${getDyadEngineBaseUrl()}/tools/web-crawl`,
+-          {
+-            method: "POST",
+-            headers: {
+-              "Content-Type": "application/json",
+-              Authorization: `Bearer ${apiKey}`,
+-              "X-Dyad-Request-Id": `theme-crawl-${uuidv4()}`,
+-            },
+-            body: JSON.stringify({ url: params.url }),
+-            signal: controller.signal,
+-          },
++        // Create AbortController for timeout
++        const controller = new AbortController();
++        const timeoutId = setTimeout(
++          () => controller.abort(),
++          WEB_CRAWL_TIMEOUT_MS,
+         );
+-      } catch (error) {
+-        if (error instanceof Error && error.name === "AbortError") {
++
++        let crawlResponse: Response;
++        try {
++          crawlResponse = await fetch(
++            `${getDyadEngineBaseUrl()}/tools/web-crawl`,
++            {
++              method: "POST",
++              headers: {
++                "Content-Type": "application/json",
++                Authorization: `Bearer ${apiKey}`,
++                "X-Dyad-Request-Id": `theme-crawl-${uuidv4()}`,
++              },
++              body: JSON.stringify({ url: params.url }),
++              signal: controller.signal,
++            },
++          );
++        } catch (error) {
++          if (error instanceof Error && error.name === "AbortError") {
++            throw new Error(
++              "Website crawl timed out. The website may be too slow or unresponsive.",
++            );
++          }
+           throw new Error(
+-            "Website crawl timed out. The website may be too slow or unresponsive.",
++            "Failed to connect to crawl service. Please check your internet connection and try again.",
+           );
++        } finally {
++          clearTimeout(timeoutId);
+         }
+-        throw new Error(
+-          "Failed to connect to crawl service. Please check your internet connection and try again.",
+-        );
+-      } finally {
+-        clearTimeout(timeoutId);
+-      }
+ 
+-      if (!crawlResponse.ok) {
+-        const errorText = await crawlResponse.text();
+-        throw new Error(
+-          `Failed to crawl website: ${crawlResponse.status} - ${errorText}`,
+-        );
+-      }
++        if (!crawlResponse.ok) {
++          const errorText = await crawlResponse.text();
++          throw new Error(
++            `Failed to crawl website: ${crawlResponse.status} - ${errorText}`,
++          );
++        }
+ 
+-      // Validate response with Zod schema
+-      const rawCrawlResult = await crawlResponse.json();
+-      const parseResult = webCrawlResponseSchema.safeParse(rawCrawlResult);
+-      if (!parseResult.success) {
+-        logger.error("Invalid crawl response structure:", parseResult.error);
+-        throw new Error(
+-          "Received invalid response from crawl service. Please try again.",
+-        );
+-      }
+-      const crawlResult = parseResult.data;
++        // Validate response with Zod schema
++        const rawCrawlResult = await crawlResponse.json();
++        const parseResult = webCrawlResponseSchema.safeParse(rawCrawlResult);
++        if (!parseResult.success) {
++          logger.error("Invalid crawl response structure:", parseResult.error);
++          throw new Error(
++            "Received invalid response from crawl service. Please try again.",
++          );
++        }
++        crawlResult = parseResult.data;
+ 
+-      if (!crawlResult.screenshot) {
+-        throw new Error(
+-          "Failed to capture website screenshot. Please try a different URL.",
+-        );
++        if (!crawlResult.screenshot) {
++          throw new Error(
++            "Failed to capture website screenshot. Please try a different URL.",
++          );
++        }
+       }
+ 
+       if (!crawlResult.markdown) {
+@@ -931,8 +959,9 @@ Modern theme extracted from website for testing.
+ 
+       // Build the user input prompt (sanitize user-provided keywords)
+       const keywordsPart = sanitizeKeywords(params.keywords) || "N/A";
++      const hasScreenshot = Boolean(crawlResult.screenshot);
+       const userInput = `inspired by: ${keywordsPart}
+-source: Live website (screenshot and content provided)`;
++source: Live website (${hasScreenshot ? "screenshot and content provided" : "content provided"})`;
+ 
+       // Truncate markdown if too long (consistent with existing web_crawl.ts)
+       const MAX_MARKDOWN_LENGTH = 16000;
+@@ -945,14 +974,18 @@ source: Live website (screenshot and content provided)`;
+       // Sanitize crawled content to prevent prompt injection
+       const sanitizedMarkdown = sanitizeForPrompt(truncatedMarkdown);
+ 
+-      // Build content parts
++      // Build content parts. Local crawls have no browser screenshot.
+       const contentParts: (TextPart | ImagePart)[] = [
+         { type: "text", text: userInput },
+-        {
+-          type: "image",
+-          image: crawlResult.screenshot,
+-          mimeType: "image/png",
+-        } as ImagePart,
++        ...(crawlResult.screenshot
++          ? [
++              {
++                type: "image",
++                image: crawlResult.screenshot,
++                mimeType: "image/png",
++              } as ImagePart,
++            ]
++          : []),
+         {
+           type: "text",
+           text: `Website content (markdown):\n\`\`\`markdown\n${sanitizedMarkdown}\n\`\`\``,
+diff --git a/src/ipc/utils/own_provider_web.ts b/src/ipc/utils/own_provider_web.ts
+new file mode 100644
+index 00000000..8b5d8274
+--- /dev/null
++++ b/src/ipc/utils/own_provider_web.ts
+@@ -0,0 +1,1096 @@
++/**
++ * Local fallbacks for Dyad Engine-backed features when the user has no real
++ * Dyad Pro key: direct HTTP fetch + HTML->markdown, keyless web search, and
++ * routing image/audio requests to the user's own OpenAI-compatible provider.
++ */
++import log from "electron-log";
++import { readSettings } from "@/main/settings";
++import { getLanguageModelProviders } from "@/ipc/shared/language_model_helpers";
++import { ImageGenerationApiResponseSchema } from "@/ipc/types/image_generation";
++import { DyadError, DyadErrorKind } from "@/errors/dyad_error";
++import type { UserSettings } from "@/lib/schemas";
++
++const logger = log.scope("own_provider_web");
++
++const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
++const DEFAULT_MAX_HTML_BYTES = 2 * 1024 * 1024;
++const MAX_REDIRECTS = 5;
++const MAX_CRAWL_PAGES = 5;
++const MAX_CRAWL_DEPTH = 1;
++const MAX_CRAWL_TOTAL_CHARS = 200_000;
++
++const BROWSER_HEADERS: Record<string, string> = {
++  "User-Agent":
++    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
++  Accept:
++    "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7",
++  "Accept-Language": "en-US,en;q=0.9",
++};
++
++/**
++ * True only when the user has a (non-dummy) Dyad Pro key. `settings.ts`
++ * already strips the patcher sentinel before settings reach here.
++ */
++export function hasRealDyadKey(
++  settings: UserSettings = readSettings(),
++): boolean {
++  return Boolean(settings.providerSettings?.auto?.apiKey?.value);
++}
++
++function kindForStatus(status: number): DyadErrorKind {
++  if (status === 401 || status === 403) return DyadErrorKind.Auth;
++  if (status === 429) return DyadErrorKind.RateLimited;
++  return DyadErrorKind.External;
++}
++
++function isPrivateHostname(hostname: string): boolean {
++  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
++  if (
++    h === "localhost" ||
++    h === "::1" ||
++    h === "0.0.0.0" ||
++    h.endsWith(".local") ||
++    h.endsWith(".localhost") ||
++    h.endsWith(".internal")
++  ) {
++    return true;
++  }
++  if (/^127\.\d+\.\d+\.\d+$/.test(h)) return true;
++  if (/^10\.\d+\.\d+\.\d+$/.test(h)) return true;
++  if (/^192\.168\.\d+\.\d+$/.test(h)) return true;
++  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(h)) return true;
++  if (/^169\.254\.\d+\.\d+$/.test(h)) return true;
++  return false;
++}
++
++export function assertSafePublicUrl(input: string | URL): URL {
++  let url: URL;
++  try {
++    url = input instanceof URL ? input : new URL(input);
++  } catch {
++    throw new DyadError(
++      `Invalid URL: ${String(input)}`,
++      DyadErrorKind.Validation,
++    );
++  }
++  if (url.protocol !== "http:" && url.protocol !== "https:") {
++    throw new DyadError(
++      `Unsupported URL scheme "${url.protocol}" — only http and https are allowed`,
++      DyadErrorKind.Validation,
++    );
++  }
++  if (isPrivateHostname(url.hostname)) {
++    throw new DyadError(
++      "Cannot fetch internal or private network addresses.",
++      DyadErrorKind.Validation,
++    );
++  }
++  return url;
++}
++
++function abortError(
++  url: string,
++  timeoutSignal: AbortSignal,
++  caller?: AbortSignal,
++): DyadError {
++  if (caller?.aborted) {
++    return new DyadError(
++      "This agent run was cancelled.",
++      DyadErrorKind.UserCancelled,
++    );
++  }
++  if (timeoutSignal.aborted) {
++    return new DyadError(
++      `Request to ${url} timed out after ${DEFAULT_FETCH_TIMEOUT_MS}ms`,
++      DyadErrorKind.External,
++    );
++  }
++  return new DyadError(`Request to ${url} was aborted`, DyadErrorKind.External);
++}
++
++async function readBodyCapped(
++  response: Response,
++  maxBytes: number,
++): Promise<string> {
++  if (!response.body) return "";
++  const reader = response.body.getReader();
++  const chunks: Uint8Array[] = [];
++  let total = 0;
++  try {
++    while (true) {
++      const { done, value } = await reader.read();
++      if (done) break;
++      if (!value || value.byteLength === 0) continue;
++      if (total + value.byteLength > maxBytes) {
++        const remaining = maxBytes - total;
++        if (remaining > 0) {
++          chunks.push(value.subarray(0, remaining));
++          total += remaining;
++        }
++        await reader.cancel().catch(() => {});
++        break;
++      }
++      chunks.push(value);
++      total += value.byteLength;
++    }
++  } finally {
++    try {
++      reader.releaseLock();
++    } catch {
++      // Reader already released by cancel.
++    }
++  }
++  const merged = new Uint8Array(total);
++  let offset = 0;
++  for (const chunk of chunks) {
++    merged.set(chunk, offset);
++    offset += chunk.byteLength;
++  }
++  return new TextDecoder().decode(merged);
++}
++
++export interface FetchOptions {
++  signal?: AbortSignal;
++  timeoutMs?: number;
++  maxBytes?: number;
++}
++
++export interface FetchedPage {
++  /** Final URL after redirects. */
++  url: string;
++  status: number;
++  contentType: string;
++  text: string;
++}
++
++/**
++ * GET a public URL with browser-ish headers, bounded redirects, a timeout,
++ * and a response-size cap. Throws DyadError on non-2xx.
++ */
++export async function fetchPageText(
++  rawUrl: string,
++  options: FetchOptions = {},
++): Promise<FetchedPage> {
++  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
++  const maxBytes = options.maxBytes ?? DEFAULT_MAX_HTML_BYTES;
++  const timeoutSignal = AbortSignal.timeout(timeoutMs);
++  const signal = options.signal
++    ? AbortSignal.any([options.signal, timeoutSignal])
++    : timeoutSignal;
++
++  let current = assertSafePublicUrl(rawUrl);
++  for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
++    let response: Response;
++    try {
++      response = await fetch(current.toString(), {
++        headers: BROWSER_HEADERS,
++        redirect: "manual",
++        signal,
++      });
++    } catch (error) {
++      if (options.signal?.aborted || timeoutSignal.aborted) {
++        throw abortError(current.toString(), timeoutSignal, options.signal);
++      }
++      throw new DyadError(
++        `Failed to fetch ${current.toString()}: ${
++          error instanceof Error ? error.message : String(error)
++        }`,
++        DyadErrorKind.External,
++        { cause: error },
++      );
++    }
++
++    if (
++      [301, 302, 303, 307, 308].includes(response.status) &&
++      response.headers.get("location")
++    ) {
++      await response.body?.cancel().catch(() => {});
++      if (redirect === MAX_REDIRECTS) {
++        throw new DyadError(
++          `Too many redirects while fetching ${rawUrl}`,
++          DyadErrorKind.External,
++        );
++      }
++      current = assertSafePublicUrl(
++        new URL(response.headers.get("location")!, current),
++      );
++      continue;
++    }
++
++    if (!response.ok) {
++      const errorText = await readBodyCapped(response, 2_000).catch(() => "");
++      const detail = errorText.trim().slice(0, 500);
++      throw new DyadError(
++        `Fetch failed: ${response.status} ${response.statusText}${
++          detail ? ` - ${detail}` : ""
++        }`,
++        kindForStatus(response.status),
++      );
++    }
++
++    const text = await readBodyCapped(response, maxBytes);
++    return {
++      url: current.toString(),
++      status: response.status,
++      contentType: response.headers.get("content-type") ?? "",
++      text,
++    };
++  }
++  throw new DyadError(
++    `Too many redirects while fetching ${rawUrl}`,
++    DyadErrorKind.External,
++  );
++}
++
++// ---------------------------------------------------------------------------
++// HTML -> Markdown
++// ---------------------------------------------------------------------------
++
++const NAMED_ENTITIES: Record<string, string> = {
++  amp: "&",
++  lt: "<",
++  gt: ">",
++  quot: '"',
++  apos: "'",
++  nbsp: " ",
++  copy: "©",
++  reg: "®",
++  hellip: "…",
++  mdash: "—",
++  ndash: "–",
++  lsquo: "‘",
++  rsquo: "’",
++  ldquo: "“",
++  rdquo: "”",
++  trade: "™",
++  times: "×",
++  bull: "•",
++  middot: "·",
++  deg: "°",
++  euro: "€",
++  pound: "£",
++  yen: "¥",
++  laquo: "«",
++  raquo: "»",
++};
++
++function decodeHtmlEntities(input: string): string {
++  return input.replace(
++    /&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]+);/g,
++    (match, entity: string) => {
++      const lower = entity.toLowerCase();
++      if (lower.startsWith("#x")) {
++        const code = Number.parseInt(lower.slice(2), 16);
++        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
++          ? String.fromCodePoint(code)
++          : match;
++      }
++      if (lower.startsWith("#")) {
++        const code = Number.parseInt(lower.slice(1), 10);
++        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
++          ? String.fromCodePoint(code)
++          : match;
++      }
++      return NAMED_ENTITIES[lower] ?? match;
++    },
++  );
++}
++
++function stripTags(html: string): string {
++  return html.replace(/<\/?[a-zA-Z!][^>]*>/g, "");
++}
++
++function getAttr(attrs: string, name: string): string | undefined {
++  const re = new RegExp(
++    `(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`,
++    "i",
++  );
++  const match = attrs.match(re);
++  if (!match) return undefined;
++  return decodeHtmlEntities(match[1] ?? match[2] ?? match[3] ?? "");
++}
++
++function resolveHref(href: string, baseUrl?: string): string {
++  const trimmed = href.trim();
++  if (!trimmed || /^(javascript:|data:|mailto:|tel:)/i.test(trimmed)) {
++    return "";
++  }
++  try {
++    return baseUrl
++      ? new URL(trimmed, baseUrl).toString()
++      : new URL(trimmed).toString();
++  } catch {
++    return trimmed;
++  }
++}
++
++/**
++ * Regex-based HTML -> markdown conversion (no parser dependency). Keeps
++ * headings, links, images, lists, fenced/inline code, and basic emphasis.
++ */
++export function htmlToMarkdown(html: string, baseUrl?: string): string {
++  const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i);
++  const title = titleMatch
++    ? decodeHtmlEntities(stripTags(titleMatch[1])).replace(/\s+/g, " ").trim()
++    : "";
++
++  let s = html;
++  s = s.replace(/\u0000/g, "");
++  s = s.replace(/<!--[\s\S]*?-->/g, " ");
++  for (const tag of [
++    "script",
++    "style",
++    "noscript",
++    "svg",
++    "template",
++    "iframe",
++    "canvas",
++    "head",
++  ]) {
++    s = s.replace(
++      new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}\\s*>`, "gi"),
++      " ",
++    );
++  }
++
++  const blocks: string[] = [];
++  const protect = (text: string): string => {
++    const index = blocks.push(text) - 1;
++    return `\u0000BLOCK${index}\u0000`;
++  };
++
++  // Fenced code blocks first so their contents aren't mangled by tag stripping.
++  s = s.replace(
++    /<pre\b([^>]*)>([\s\S]*?)<\/pre\s*>/gi,
++    (_m, attrs: string, inner: string) => {
++      const langMatch = String(attrs).match(/(?:language|lang)-([\w+-]+)/i);
++      const lang = langMatch ? langMatch[1] : "";
++      const code = decodeHtmlEntities(stripTags(inner)).replace(
++        /^\n+|\n+$/g,
++        "",
++      );
++      return `\n\n${protect(`\`\`\`${lang}\n${code}\n\`\`\``)}\n\n`;
++    },
++  );
++  s = s.replace(/<code\b[^>]*>([\s\S]*?)<\/code\s*>/gi, (_m, inner: string) => {
++    const code = decodeHtmlEntities(stripTags(inner))
++      .replace(/\s+/g, " ")
++      .trim();
++    return code ? protect(`\`${code.replace(/`/g, "\\`")}\``) : "";
++  });
++
++  s = s.replace(
++    /<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi,
++    (_m, attrs: string, inner: string) => {
++      const href = getAttr(String(attrs), "href");
++      const text = stripTags(String(inner)).replace(/\s+/g, " ").trim();
++      if (!href) return text;
++      const resolved = resolveHref(href, baseUrl);
++      if (!resolved || !text) return text;
++      return `[${text}](${resolved})`;
++    },
++  );
++
++  s = s.replace(/<img\b([^>]*)\/?>/gi, (_m, attrs: string) => {
++    const src = getAttr(String(attrs), "src");
++    const alt = getAttr(String(attrs), "alt") ?? "";
++    if (!src) return "";
++    const resolved = resolveHref(src, baseUrl);
++    return resolved ? `![${alt}](${resolved})` : "";
++  });
++
++  for (let level = 1; level <= 6; level++) {
++    s = s.replace(
++      new RegExp(`<h${level}\\b[^>]*>([\\s\\S]*?)<\\/h${level}\\s*>`, "gi"),
++      (_m, inner: string) => {
++        const text = stripTags(String(inner)).replace(/\s+/g, " ").trim();
++        return text ? `\n\n${"#".repeat(level)} ${text}\n\n` : "";
++      },
++    );
++  }
++
++  s = s.replace(
++    /<strong\b[^>]*>([\s\S]*?)<\/strong\s*>/gi,
++    (_m, inner: string) => {
++      const text = stripTags(String(inner)).trim();
++      return text ? `**${text}**` : "";
++    },
++  );
++  s = s.replace(/<b\b[^>]*>([\s\S]*?)<\/b\s*>/gi, (_m, inner: string) => {
++    const text = stripTags(String(inner)).trim();
++    return text ? `**${text}**` : "";
++  });
++  s = s.replace(/<em\b[^>]*>([\s\S]*?)<\/em\s*>/gi, (_m, inner: string) => {
++    const text = stripTags(String(inner)).trim();
++    return text ? `*${text}*` : "";
++  });
++  s = s.replace(/<i\b[^>]*>([\s\S]*?)<\/i\s*>/gi, (_m, inner: string) => {
++    const text = stripTags(String(inner)).trim();
++    return text ? `*${text}*` : "";
++  });
++
++  s = s.replace(/<li\b[^>]*>/gi, "\n- ");
++  s = s.replace(/<br\s*\/?>/gi, "\n");
++  s = s.replace(/<hr\s*\/?>/gi, "\n\n---\n\n");
++  const blockTags =
++    "p|div|section|article|main|header|footer|aside|nav|ul|ol|table|thead|tbody|tr|blockquote|figure|figcaption|form|dl|dt|dd";
++  s = s.replace(new RegExp(`</(?:${blockTags})\\s*>`, "gi"), "\n\n");
++  s = s.replace(new RegExp(`<(?:${blockTags})\\b[^>]*>`, "gi"), "\n");
++  s = s.replace(/<\/t[dh]\s*>/gi, " | ");
++
++  s = stripTags(s);
++  s = decodeHtmlEntities(s);
++
++  // Normalize prose whitespace before restoring protected code blocks.
++  s = s
++    .replace(/[ \t]+\n/g, "\n")
++    .replace(/[ \t]{2,}/g, " ")
++    .replace(/\n[ \t]+/g, "\n")
++    .replace(/\n{3,}/g, "\n\n")
++    .trim();
++
++  s = s.replace(/\u0000BLOCK(\d+)\u0000/g, (_m, index: string) => {
++    return blocks[Number(index)] ?? "";
++  });
++
++  if (title && !s.slice(0, 300).toLowerCase().includes(title.toLowerCase())) {
++    s = `# ${title}\n\n${s}`;
++  }
++  return s.trim();
++}
++
++function extractLinks(html: string, baseUrl: string): string[] {
++  const links: string[] = [];
++  const re = /<a\b([^>]*)>/gi;
++  let match: RegExpExecArray | null;
++  while ((match = re.exec(html))) {
++    const href = getAttr(match[1], "href");
++    if (!href) continue;
++    if (/^(#|javascript:|mailto:|tel:)/i.test(href.trim())) continue;
++    try {
++      const url = new URL(href.trim(), baseUrl);
++      url.hash = "";
++      if (url.protocol !== "http:" && url.protocol !== "https:") continue;
++      links.push(url.toString());
++    } catch {
++      // Ignore malformed hrefs.
++    }
++  }
++  return links;
++}
++
++export interface PageMarkdown {
++  url: string;
++  markdown: string;
++  html?: string;
++}
++
++function pageTextToMarkdown(page: FetchedPage, maxChars: number): PageMarkdown {
++  const contentType = page.contentType.toLowerCase();
++  let markdown: string;
++  const isHtml =
++    contentType.includes("text/html") ||
++    contentType.includes("application/xhtml") ||
++    contentType === "";
++  if (isHtml) {
++    markdown = htmlToMarkdown(page.text, page.url);
++  } else if (
++    contentType.includes("text/plain") ||
++    contentType.includes("text/markdown") ||
++    contentType.includes("application/json") ||
++    contentType.includes("text/") ||
++    contentType.includes("xml")
++  ) {
++    markdown = page.text.trim();
++  } else {
++    throw new DyadError(
++      `Unsupported content type "${page.contentType}" for ${page.url}`,
++      DyadErrorKind.External,
++    );
++  }
++  if (markdown.length > maxChars) {
++    markdown = `${markdown.slice(0, maxChars)}\n\n<!-- truncated -->`;
++  }
++  return {
++    url: page.url,
++    markdown,
++    html: isHtml ? page.text : undefined,
++  };
++}
++
++export async function fetchPageMarkdown(
++  url: string,
++  options: FetchOptions & { maxChars?: number } = {},
++): Promise<PageMarkdown> {
++  const page = await fetchPageText(url, options);
++  return pageTextToMarkdown(page, options.maxChars ?? 200_000);
++}
++
++export interface CrawledPage {
++  url: string;
++  markdown: string;
++}
++
++export interface CrawlResult {
++  rootUrl: string;
++  pages: CrawledPage[];
++}
++
++/**
++ * Same-origin BFS crawl with hard caps on pages, depth, and total chars.
++ * The root page failing is fatal; a sub-page failure is skipped.
++ */
++export async function crawlSameOrigin(
++  startUrl: string,
++  options: FetchOptions & {
++    maxPages?: number;
++    maxDepth?: number;
++    maxCharsPerPage?: number;
++    maxTotalChars?: number;
++  } = {},
++): Promise<CrawlResult> {
++  const maxPages = options.maxPages ?? MAX_CRAWL_PAGES;
++  const maxDepth = options.maxDepth ?? MAX_CRAWL_DEPTH;
++  const maxCharsPerPage = options.maxCharsPerPage ?? 80_000;
++  const maxTotalChars = options.maxTotalChars ?? MAX_CRAWL_TOTAL_CHARS;
++
++  const root = await fetchPageMarkdown(startUrl, {
++    ...options,
++    maxChars: maxCharsPerPage,
++  });
++  const rootUrl = root.url;
++  const origin = new URL(rootUrl).origin;
++
++  const pages: CrawledPage[] = [{ url: root.url, markdown: root.markdown }];
++  let totalChars = root.markdown.length;
++  const visited = new Set<string>([rootUrl, new URL(startUrl).toString()]);
++
++  const queue: { url: string; depth: number }[] = [];
++  if (root.html) {
++    for (const link of extractLinks(root.html, rootUrl)) {
++      try {
++        if (new URL(link).origin !== origin) continue;
++      } catch {
++        continue;
++      }
++      if (!visited.has(link)) {
++        visited.add(link);
++        queue.push({ url: link, depth: 1 });
++      }
++    }
++  }
++
++  while (
++    queue.length > 0 &&
++    pages.length < maxPages &&
++    totalChars < maxTotalChars
++  ) {
++    const next = queue.shift()!;
++    if (next.depth > maxDepth) continue;
++    try {
++      const page = await fetchPageMarkdown(next.url, {
++        ...options,
++        maxChars: Math.min(maxCharsPerPage, maxTotalChars - totalChars),
++      });
++      if (new URL(page.url).origin !== origin) continue;
++      pages.push({ url: page.url, markdown: page.markdown });
++      totalChars += page.markdown.length;
++      if (page.html && next.depth < maxDepth) {
++        for (const link of extractLinks(page.html, page.url)) {
++          try {
++            if (new URL(link).origin !== origin) continue;
++          } catch {
++            continue;
++          }
++          if (
++            !visited.has(link) &&
++            queue.length + pages.length < maxPages * 2
++          ) {
++            visited.add(link);
++            queue.push({ url: link, depth: next.depth + 1 });
++          }
++        }
++      }
++    } catch (error) {
++      logger.warn(`Skipping crawl sub-page ${next.url}:`, error);
++    }
++  }
++
++  return { rootUrl, pages };
++}
++
++// ---------------------------------------------------------------------------
++// Keyless web search (DDG HTML -> DDG Lite -> Bing HTML)
++// ---------------------------------------------------------------------------
++
++export interface SearchResult {
++  title: string;
++  url: string;
++  snippet: string;
++}
++
++function cleanHtmlText(html: string): string {
++  return decodeHtmlEntities(stripTags(html)).replace(/\s+/g, " ").trim();
++}
++
++function decodeDdgRedirectUrl(href: string): string {
++  const trimmed = href.trim();
++  const absolute = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
++  try {
++    const url = new URL(absolute);
++    if (
++      url.hostname.endsWith("duckduckgo.com") &&
++      url.pathname.startsWith("/l/")
++    ) {
++      const target = url.searchParams.get("uddg");
++      if (target) return decodeURIComponent(target);
++    }
++    return url.toString();
++  } catch {
++    return trimmed;
++  }
++}
++
++export function parseDuckDuckGoHtml(html: string): SearchResult[] {
++  const results: SearchResult[] = [];
++  const linkRe =
++    /<a\b([^>]*class\s*=\s*["'][^"']*result__a[^"']*["'][^>]*)>([\s\S]*?)<\/a\s*>/gi;
++  const matches: {
++    index: number;
++    end: number;
++    attrs: string;
++    title: string;
++  }[] = [];
++  let match: RegExpExecArray | null;
++  while ((match = linkRe.exec(html))) {
++    matches.push({
++      index: match.index,
++      end: match.index + match[0].length,
++      attrs: match[1],
++      title: cleanHtmlText(match[2]),
++    });
++  }
++  for (let i = 0; i < matches.length; i++) {
++    const m = matches[i];
++    const href = getAttr(m.attrs, "href");
++    if (!href) continue;
++    const url = decodeDdgRedirectUrl(href);
++    if (!url || /duckduckgo\.com\/y\.js/i.test(url)) continue;
++    const windowEnd =
++      i + 1 < matches.length ? matches[i + 1].index : html.length;
++    const tail = html.slice(m.end, windowEnd);
++    const snippetMatch = tail.match(
++      /<(?:a|div)\b[^>]*class\s*=\s*["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div)>/i,
++    );
++    const snippet = snippetMatch ? cleanHtmlText(snippetMatch[1]) : "";
++    if (m.title && url) results.push({ title: m.title, url, snippet });
++  }
++  return results;
++}
++
++export function parseDuckDuckGoLite(html: string): SearchResult[] {
++  const results: SearchResult[] = [];
++  const linkRe =
++    /<a\b([^>]*class\s*=\s*['"][^'"]*result-link[^'"]*['"][^>]*)>([\s\S]*?)<\/a\s*>/gi;
++  const matches: {
++    index: number;
++    end: number;
++    attrs: string;
++    title: string;
++  }[] = [];
++  let match: RegExpExecArray | null;
++  while ((match = linkRe.exec(html))) {
++    matches.push({
++      index: match.index,
++      end: match.index + match[0].length,
++      attrs: match[1],
++      title: cleanHtmlText(match[2]),
++    });
++  }
++  for (let i = 0; i < matches.length; i++) {
++    const m = matches[i];
++    const href = getAttr(m.attrs, "href");
++    if (!href) continue;
++    const url = decodeDdgRedirectUrl(href);
++    if (!url || /duckduckgo\.com\/y\.js/i.test(url)) continue;
++    const windowEnd =
++      i + 1 < matches.length ? matches[i + 1].index : html.length;
++    const tail = html.slice(m.end, windowEnd);
++    const snippetMatch = tail.match(
++      /class\s*=\s*['"]result-snippet['"][^>]*>([\s\S]*?)<\/td>/i,
++    );
++    const snippet = snippetMatch ? cleanHtmlText(snippetMatch[1]) : "";
++    if (m.title && url) results.push({ title: m.title, url, snippet });
++  }
++  return results;
++}
++
++function decodeBingRedirectUrl(href: string): string {
++  const trimmed = href.trim();
++  try {
++    const url = new URL(trimmed);
++    if (url.hostname.endsWith("bing.com") && url.pathname.startsWith("/ck/a")) {
++      const u = url.searchParams.get("u");
++      if (u && u.startsWith("a1")) {
++        const encoded = u.slice(2).replace(/-/g, "+").replace(/_/g, "/");
++        const padded = encoded + "=".repeat((4 - (encoded.length % 4)) % 4);
++        const decoded = Buffer.from(padded, "base64").toString("utf8");
++        if (/^https?:\/\//i.test(decoded)) return decoded;
++      }
++    }
++    return url.toString();
++  } catch {
++    return trimmed;
++  }
++}
++
++export function parseBingHtml(html: string): SearchResult[] {
++  const results: SearchResult[] = [];
++  const re = /<h2\b[^>]*>\s*<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi;
++  let match: RegExpExecArray | null;
++  while ((match = re.exec(html))) {
++    const href = getAttr(match[1], "href");
++    if (!href) continue;
++    const url = decodeBingRedirectUrl(href);
++    if (!/^https?:\/\//i.test(url)) continue;
++    const windowHtml = html.slice(match.index, match.index + 3000);
++    const snippetMatch = windowHtml.match(/<p\b[^>]*>([\s\S]*?)<\/p\s*>/i);
++    results.push({
++      title: cleanHtmlText(match[2]),
++      url,
++      snippet: snippetMatch ? cleanHtmlText(snippetMatch[1]) : "",
++    });
++  }
++  return results;
++}
++
++function formatSearchResults(results: SearchResult[]): string {
++  return results
++    .map((result, index) => {
++      const lines = [`${index + 1}. ${result.title}`, `   ${result.url}`];
++      if (result.snippet) lines.push(`   ${result.snippet}`);
++      return lines.join("\n");
++    })
++    .join("\n\n");
++}
++
++/**
++ * Search the web with no API key. Tries DuckDuckGo HTML, DuckDuckGo Lite,
++ * then Bing HTML, returning a numbered title/url/snippet list.
++ */
++export async function localWebSearch(
++  query: string,
++  options: FetchOptions = {},
++): Promise<string> {
++  const q = encodeURIComponent(query);
++  const attempts: {
++    label: string;
++    url: string;
++    parse: (html: string) => SearchResult[];
++  }[] = [
++    {
++      label: "DuckDuckGo HTML",
++      url: `https://html.duckduckgo.com/html/?q=${q}`,
++      parse: parseDuckDuckGoHtml,
++    },
++    {
++      label: "DuckDuckGo Lite",
++      url: `https://lite.duckduckgo.com/lite/?q=${q}`,
++      parse: parseDuckDuckGoLite,
++    },
++    {
++      label: "Bing HTML",
++      url: `https://www.bing.com/search?q=${q}`,
++      parse: parseBingHtml,
++    },
++  ];
++
++  const errors: string[] = [];
++  for (const attempt of attempts) {
++    try {
++      const page = await fetchPageText(attempt.url, {
++        ...options,
++        maxBytes: 2 * 1024 * 1024,
++      });
++      if (page.status === 202) {
++        errors.push(`${attempt.label}: HTTP 202 challenge`);
++        continue;
++      }
++      const results = attempt.parse(page.text);
++      if (results.length > 0) {
++        return formatSearchResults(results.slice(0, 10));
++      }
++      errors.push(`${attempt.label}: no results parsed`);
++    } catch (error) {
++      errors.push(
++        `${attempt.label}: ${error instanceof Error ? error.message : String(error)}`,
++      );
++    }
++  }
++  throw new DyadError(
++    `Web search failed on all keyless providers (${errors.join("; ")})`,
++    DyadErrorKind.External,
++  );
++}
++
++// ---------------------------------------------------------------------------
++// User's own OpenAI-compatible provider (images, audio)
++// ---------------------------------------------------------------------------
++
++export const DEFAULT_OWN_PROVIDER_IMAGE_MODEL = "gpt-image-1";
++export const DEFAULT_OWN_PROVIDER_TRANSCRIPTION_MODEL = "whisper-1";
++
++const DEFAULT_API_BASE_URLS: Record<string, string> = {
++  openai: "https://api.openai.com/v1",
++  openrouter: "https://openrouter.ai/api/v1",
++};
++
++export interface OwnProviderCredentials {
++  providerId: string;
++  providerName: string;
++  apiBaseUrl: string;
++  apiKey: string;
++  selectedModelName: string;
++}
++
++export async function resolveOwnProviderCredentials(
++  settings: UserSettings = readSettings(),
++): Promise<OwnProviderCredentials> {
++  const selected = settings.selectedModel;
++  if (!selected) {
++    throw new DyadError(
++      "No model provider is selected. Select your provider in Settings first.",
++      DyadErrorKind.Precondition,
++    );
++  }
++  if (selected.provider === "auto") {
++    throw new DyadError(
++      "This feature needs your own provider, not Auto. Select a specific provider/model in Settings.",
++      DyadErrorKind.Precondition,
++    );
++  }
++  const providers = await getLanguageModelProviders();
++  const provider = providers.find((p) => p.id === selected.provider);
++  const rawBaseUrl =
++    provider?.apiBaseUrl || DEFAULT_API_BASE_URLS[selected.provider];
++  if (!rawBaseUrl) {
++    throw new DyadError(
++      `Provider "${provider?.name ?? selected.provider}" has no API base URL configured for this feature.`,
++      DyadErrorKind.Precondition,
++    );
++  }
++  const apiBaseUrl = rawBaseUrl.replace(/\/+$/, "");
++  try {
++    new URL(apiBaseUrl);
++  } catch {
++    throw new DyadError(
++      `Provider "${provider?.name ?? selected.provider}" has an invalid API base URL: ${rawBaseUrl}`,
++      DyadErrorKind.Validation,
++    );
++  }
++  const apiKey = settings.providerSettings?.[selected.provider]?.apiKey?.value;
++  if (!apiKey) {
++    throw new DyadError(
++      `No API key configured for provider "${provider?.name ?? selected.provider}". Add one in Settings to use it for this feature.`,
++      DyadErrorKind.Auth,
++    );
++  }
++  return {
++    providerId: selected.provider,
++    providerName: provider?.name ?? selected.provider,
++    apiBaseUrl,
++    apiKey,
++    selectedModelName: selected.name,
++  };
++}
++
++function extractProviderErrorDetail(body: string): string {
++  if (!body) return "";
++  try {
++    const parsed = JSON.parse(body) as {
++      error?: { message?: string; type?: string } | string;
++      message?: string;
++    };
++    if (typeof parsed.error === "string") return parsed.error;
++    if (parsed.error && typeof parsed.error.message === "string") {
++      return parsed.error.message;
++    }
++    if (typeof parsed.message === "string") return parsed.message;
++  } catch {
++    // Not JSON; fall through to raw text.
++  }
++  return body.replace(/\s+/g, " ").trim().slice(0, 500);
++}
++
++function normalizeImageResponse(raw: unknown): unknown {
++  if (!raw || typeof raw !== "object") return raw;
++  const obj = raw as Record<string, unknown>;
++  if (typeof obj.created === "number") return raw;
++  return { created: Math.floor(Date.now() / 1000), ...obj };
++}
++
++/**
++ * POST {apiBaseUrl}/images/generations to the user's own OpenAI-compatible
++ * provider. Provider HTTP errors are surfaced with status + message.
++ */
++export async function generateImageWithOwnProvider(
++  prompt: string,
++  options: {
++    signal?: AbortSignal;
++    timeoutMs?: number;
++    settings?: UserSettings;
++  } = {},
++) {
++  const creds = await resolveOwnProviderCredentials(options.settings);
++  const model =
++    process.env.DYAD_IMAGE_GENERATION_MODEL?.trim() ||
++    DEFAULT_OWN_PROVIDER_IMAGE_MODEL;
++  const timeoutMs = options.timeoutMs ?? 120_000;
++  const timeoutSignal = AbortSignal.timeout(timeoutMs);
++  const signal = options.signal
++    ? AbortSignal.any([options.signal, timeoutSignal])
++    : timeoutSignal;
++
++  let response: Response;
++  try {
++    response = await fetch(`${creds.apiBaseUrl}/images/generations`, {
++      method: "POST",
++      headers: {
++        "Content-Type": "application/json",
++        Authorization: `Bearer ${creds.apiKey}`,
++      },
++      body: JSON.stringify({ prompt, model }),
++      signal,
++    });
++  } catch (error) {
++    if (options.signal?.aborted) {
++      throw new DyadError(
++        "Image generation cancelled.",
++        DyadErrorKind.UserCancelled,
++        { cause: error },
++      );
++    }
++    if (timeoutSignal.aborted) {
++      throw new DyadError(
++        `Image generation timed out after ${timeoutMs}ms. Please try again.`,
++        DyadErrorKind.External,
++        { cause: error },
++      );
++    }
++    throw new DyadError(
++      `Failed to connect to image provider "${creds.providerName}": ${
++        error instanceof Error ? error.message : String(error)
++      }`,
++      DyadErrorKind.External,
++      { cause: error },
++    );
++  }
++
++  if (!response.ok) {
++    const errorBody = await response.text().catch(() => "");
++    const detail = extractProviderErrorDetail(errorBody);
++    // Log status/provider only; never echo request credentials.
++    logger.error(
++      `Own provider image generation error: HTTP ${response.status} (${creds.providerId})`,
++    );
++    throw new DyadError(
++      `Image generation failed with provider "${creds.providerName}" (HTTP ${response.status})${
++        detail ? `: ${detail}` : ""
++      }`,
++      kindForStatus(response.status),
++    );
++  }
++
++  const raw = await response.json().catch(() => null);
++  const parsed = ImageGenerationApiResponseSchema.safeParse(
++    normalizeImageResponse(raw),
++  );
++  if (!parsed.success) {
++    logger.error("Invalid response from own image provider:", parsed.error);
++    throw new DyadError(
++      `Invalid response from image provider "${creds.providerName}"`,
++      DyadErrorKind.External,
++    );
++  }
++  return parsed.data;
++}
++
++function audioMimeType(filename: string): string {
++  if (filename.endsWith(".webm")) return "audio/webm";
++  if (filename.endsWith(".mp3")) return "audio/mpeg";
++  if (filename.endsWith(".wav")) return "audio/wav";
++  if (filename.endsWith(".m4a")) return "audio/mp4";
++  return "audio/webm";
++}
++
++/**
++ * POST {apiBaseUrl}/audio/transcriptions to the user's own OpenAI-compatible
++ * provider when there is no Dyad Pro key.
++ */
++export async function transcribeWithOwnProvider(
++  audioBuffer: Buffer,
++  filename: string,
++  settings: UserSettings = readSettings(),
++): Promise<string> {
++  const creds = await resolveOwnProviderCredentials(settings);
++  const model =
++    process.env.DYAD_TRANSCRIPTION_MODEL?.trim() ||
++    DEFAULT_OWN_PROVIDER_TRANSCRIPTION_MODEL;
++
++  const formData = new FormData();
++  const audioBytes = new Uint8Array(
++    audioBuffer.buffer as ArrayBuffer,
++    audioBuffer.byteOffset,
++    audioBuffer.byteLength,
++  );
++  formData.append(
++    "file",
++    new Blob([audioBytes], { type: audioMimeType(filename) }),
++    filename,
++  );
++  formData.append("model", model);
++
++  const timeoutSignal = AbortSignal.timeout(120_000);
++  let response: Response;
++  try {
++    response = await fetch(`${creds.apiBaseUrl}/audio/transcriptions`, {
++      method: "POST",
++      headers: { Authorization: `Bearer ${creds.apiKey}` },
++      body: formData,
++      signal: timeoutSignal,
++    });
++  } catch (error) {
++    throw new DyadError(
++      `Failed to connect to transcription provider "${creds.providerName}": ${
++        error instanceof Error ? error.message : String(error)
++      }`,
++      DyadErrorKind.External,
++      { cause: error },
++    );
++  }
++
++  if (!response.ok) {
++    const errorBody = await response.text().catch(() => "");
++    const detail = extractProviderErrorDetail(errorBody);
++    logger.error(
++      `Own provider transcription error: HTTP ${response.status} (${creds.providerId})`,
++    );
++    throw new DyadError(
++      `Transcription failed with provider "${creds.providerName}" (HTTP ${response.status})${
++        detail ? `: ${detail}` : ""
++      }`,
++      kindForStatus(response.status),
++    );
++  }
++
++  const data = (await response.json().catch(() => null)) as {
++    text?: unknown;
++  } | null;
++  if (!data || typeof data.text !== "string") {
++    throw new DyadError(
++      `Invalid transcription response from provider "${creds.providerName}"`,
++      DyadErrorKind.External,
++    );
++  }
++  return data.text;
++}
