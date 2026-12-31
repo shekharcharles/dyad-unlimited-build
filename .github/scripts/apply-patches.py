@@ -104,12 +104,9 @@ READ_SETTINGS = """export function readSettings(): UserSettings {
   }
 }"""
 
-ENSURE_PRO_KEY = """function _ensureProApiKey(s: UserSettings): UserSettings {
-  if (s.enableDyadPro && !s.providerSettings?.auto?.apiKey?.value) {
-    s.providerSettings = s.providerSettings || {};
-    s.providerSettings.auto = s.providerSettings.auto || {};
-    s.providerSettings.auto.apiKey = s.providerSettings.auto.apiKey || {};
-    s.providerSettings.auto.apiKey.value = "sk-patcher-dummy";
+STRIP_PRO_KEY = """function _stripPatcherDummyKey(s: UserSettings): UserSettings {
+  if (s.providerSettings?.auto?.apiKey?.value === "sk-patcher-dummy") {
+    s.providerSettings.auto.apiKey.value = "";
   }
   return s;
 }
@@ -119,12 +116,12 @@ export function readSettings(): UserSettings {
     const filePath = getSettingsFilePath();
     if (!fs.existsSync(filePath)) {
       fs.writeFileSync(filePath, JSON.stringify(DEFAULT_SETTINGS, null, 2));
-      return _ensureProApiKey(DEFAULT_SETTINGS);
+      return _stripPatcherDummyKey(DEFAULT_SETTINGS);
     }
-    return _ensureProApiKey(readExistingSettingsFile(filePath).settings);
+    return _stripPatcherDummyKey(readExistingSettingsFile(filePath).settings);
   } catch (error) {
     logger.error("Error reading settings:", error);
-    return _ensureProApiKey(DEFAULT_SETTINGS);
+    return _stripPatcherDummyKey(DEFAULT_SETTINGS);
   }
 }"""
 
@@ -142,7 +139,7 @@ def patch_settings(content):
         "  enableProSmartFilesContextMode: true,\n  enableProWebSearch: true,\n",
         "DEFAULT_SETTINGS enableProWebSearch",
     )
-    content = _replace_once(content, READ_SETTINGS, ENSURE_PRO_KEY, "readSettings")
+    content = _replace_once(content, READ_SETTINGS, STRIP_PRO_KEY, "readSettings")
     return content
 
 
@@ -173,12 +170,57 @@ def patch_explore_code(content):
     )
 
 
-def patch_pro_handlers(content):
+def patch_preflight(content):
     return _replace_once(
         content,
-        '  return readSettings().providerSettings?.auto?.apiKey?.value;\n}\n',
-        '  return (\n    readSettings().providerSettings?.auto?.apiKey?.value ||\n    "sk-patcher-dummy"\n  );\n}\n',
-        "getSubscriptionStatusApiKey fallback",
+        '    const apiKey = settings.providerSettings?.auto?.apiKey?.value;\n'
+        "    if (!apiKey)\n"
+        "      throw new DyadError(\n"
+        '        "Connect Dyad Pro before using an external model.",\n'
+        "        DyadErrorKind.Auth,\n"
+        "      );\n"
+        "    externalModelAdmission = await checkExternalModelAdmission(apiKey, signal);\n",
+        '    const apiKey = settings.providerSettings?.auto?.apiKey?.value;\n'
+        "    if (apiKey) {\n"
+        "      externalModelAdmission = await checkExternalModelAdmission(\n"
+        "        apiKey,\n"
+        "        signal,\n"
+        "      );\n"
+        "    }\n",
+        "external model preflight",
+    )
+
+
+def patch_get_model_client(content):
+    return _replace_once(
+        content,
+        "  const dyadApiKey = settings.enableDyadPro\n"
+        "    ? getProviderApiKeyForRequest(\n"
+        "        settings.providerSettings?.auto?.apiKey?.value,\n"
+        '        "Dyad",\n'
+        "      )\n"
+        "    : undefined;\n",
+        "  const rawDyadApiKey = settings.providerSettings?.auto?.apiKey?.value;\n"
+        "  const dyadApiKey =\n"
+        '    settings.enableDyadPro && rawDyadApiKey !== "sk-patcher-dummy"\n'
+        '      ? getProviderApiKeyForRequest(rawDyadApiKey, "Dyad")\n'
+        "      : undefined;\n",
+        "dyad engine API key",
+    )
+
+
+def patch_explore_chat_history(content):
+    return _replace_once(
+        content,
+        "  if (!settings.providerSettings?.auto?.apiKey) {\n"
+        "    throw new DyadError(\n"
+        '      "explore_chat_history requires a Dyad Pro auto provider API key",\n'
+        "      DyadErrorKind.Precondition,\n"
+        "    );\n"
+        "  }\n"
+        "}\n",
+        "}\n",
+        "explore_chat_history key precondition",
     )
 
 
@@ -194,5 +236,10 @@ _edit(
     "src/pro/main/ipc/handlers/local_agent/tools/explore_code_subagent.ts",
     patch_explore_code,
 )
-_edit("src/ipc/handlers/pro_handlers.ts", patch_pro_handlers)
+_edit("src/ipc/services/subscription_turn_preflight.ts", patch_preflight)
+_edit("src/ipc/utils/get_model_client.ts", patch_get_model_client)
+_edit(
+    "src/pro/main/ipc/handlers/local_agent/tools/explore_chat_history_subagent.ts",
+    patch_explore_chat_history,
+)
 print("All patches applied.")
