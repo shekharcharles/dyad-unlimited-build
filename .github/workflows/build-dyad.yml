@@ -112,6 +112,11 @@ jobs:
           node node_modules/@vscode/ripgrep/lib/postinstall.js
           node node_modules/dugite/script/download-git.js
 
+      - name: Select Squirrel 7-Zip binary
+        working-directory: ./dyad-src/node_modules/electron-winstaller
+        run: node ./script/select-7z-arch.js
+        # npm install --ignore-scripts skips this package's install script.
+
       - name: Apply all patches (Unlimited Agent + Full Pro)
         run: python .github/scripts/apply-patches.py ./dyad-src win32
 
