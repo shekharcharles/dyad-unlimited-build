@@ -83,7 +83,7 @@ jobs:
           # === PATCH 1: Unlimited Agent Quota ===
           with open('src/lib/free_agent_quota_limit.ts') as f:
               content = f.read()
-          content = content.replace('FREE_AGENT_QUOTA_LIMIT = 10', 'FREE_AGENT_QUOTA_LIMIT = 99999')
+          content = content.replace('FREE_AGENT_QUOTA_LIMIT = 20', 'FREE_AGENT_QUOTA_LIMIT = 99999')
           with open('src/lib/free_agent_quota_limit.ts', 'w') as f:
               f.write(content)
           print("✅ FREE_AGENT_QUOTA_LIMIT = 99999")
