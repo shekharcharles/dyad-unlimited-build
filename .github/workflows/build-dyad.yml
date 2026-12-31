@@ -20,7 +20,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Clone Dyad source
-        run: git clone https://github.com/dyad-sh/dyad.git dyad-src
+        run: |
+          git clone https://github.com/dyad-sh/dyad.git dyad-src
+          git -C dyad-src checkout 6423c23696826f65c0252700ad34b4cf0c54ef65
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
