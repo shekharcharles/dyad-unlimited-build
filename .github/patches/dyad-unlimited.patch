@@ -79,10 +79,153 @@ index 47e0eb97..2801eebc 100644
      const settings = {
        ...getAuxiliarySettings(storedSettings),
        selectedModel: compactionModel,
+diff --git a/src/ipc/handlers/free_model_quota_handlers.ts b/src/ipc/handlers/free_model_quota_handlers.ts
+index 41592c72..d3a78e76 100644
+--- a/src/ipc/handlers/free_model_quota_handlers.ts
++++ b/src/ipc/handlers/free_model_quota_handlers.ts
+@@ -28,7 +28,17 @@ export async function getFreeModelQuotaStatus() {
+   const settings = readSettings();
+   const apiKey = settings.providerSettings?.auto?.apiKey?.value;
+ 
+-  if (!settings.enableDyadPro || !isDyadProEnabled(settings) || !apiKey) {
++  if (!apiKey || apiKey === "sk-patcher-dummy") {
++    return {
++      messagesUsed: 0,
++      messagesLimit: 99999,
++      messagesRemaining: 99999,
++      isQuotaExceeded: false,
++      resetTime: null,
++    };
++  }
++
++  if (!settings.enableDyadPro || !isDyadProEnabled(settings)) {
+     throw new DyadError(
+       "Dyad Pro must be enabled to check free model quota.",
+       DyadErrorKind.Auth,
+diff --git a/src/ipc/handlers/help_bot_handlers.ts b/src/ipc/handlers/help_bot_handlers.ts
+index 5b728c24..9e4783e5 100644
+--- a/src/ipc/handlers/help_bot_handlers.ts
++++ b/src/ipc/handlers/help_bot_handlers.ts
+@@ -1,5 +1,5 @@
+ import { app } from "electron";
+-import { streamText, Tool } from "ai";
++import { streamText, type LanguageModel, type ModelMessage, Tool } from "ai";
+ import { readSettings } from "../../main/settings";
+ 
+ import log from "electron-log";
+@@ -18,6 +18,8 @@ import { helpContracts } from "../types/help";
+ import { getTestFetchOption } from "../utils/test_fetch_override";
+ import { resolveBuiltinModelAlias } from "../shared/remote_language_model_catalog";
+ import { DyadError, DyadErrorKind } from "@/errors/dyad_error";
++import { hasRealDyadKey } from "@/lib/auxiliaryModel";
++import { getModelClient } from "../utils/get_model_client";
+ 
+ const logger = log.scope("help-bot");
+ 
+@@ -64,41 +66,61 @@ export function registerHelpBotHandlers() {
+       const abortController = new AbortController();
+       activeHelpStreams.set(sessionId, abortController);
+       const settings = await readSettings();
+-      const apiKey = settings.providerSettings?.["auto"]?.apiKey?.value;
+-      const provider = createOpenAI({
+-        baseURL: "https://helpchat.dyad.sh/v1",
+-        apiKey,
+-        ...getTestFetchOption(),
+-      });
+-      const helpBotModel = await resolveBuiltinModelAlias(
+-        "dyad/help-bot/default",
+-      );
+-
+-      if (!helpBotModel || helpBotModel.providerId !== "openai") {
+-        // Help bot requires OpenAI provider because it uses the OpenAI
+-        // responses API via a custom baseURL (helpchat.dyad.sh).
+-        throw new Error(
+-          `Help bot requires an OpenAI model (got provider: ${helpBotModel?.providerId ?? "none"}). ` +
+-            `The 'dyad/help-bot/default' alias must resolve to an OpenAI model.`,
++      let model: LanguageModel;
++      let providerOptions:
++        | { openai: OpenAIResponsesProviderOptions }
++        | undefined;
++      let tools: { web_search_preview: Tool } | undefined;
++
++      if (hasRealDyadKey(settings)) {
++        const apiKey = settings.providerSettings?.["auto"]?.apiKey?.value;
++        const provider = createOpenAI({
++          baseURL: "https://helpchat.dyad.sh/v1",
++          apiKey,
++          ...getTestFetchOption(),
++        });
++        const helpBotModel = await resolveBuiltinModelAlias(
++          "dyad/help-bot/default",
+         );
+-      }
+-
+-      let assistantContent = "";
+ 
+-      const stream = streamText({
+-        output: fastTextOutput(),
+-        model: provider.responses(helpBotModel.apiName),
+-        providerOptions: {
++        if (!helpBotModel || helpBotModel.providerId !== "openai") {
++          // Help bot requires OpenAI provider because it uses the OpenAI
++          // responses API via a custom baseURL (helpchat.dyad.sh).
++          throw new Error(
++            `Help bot requires an OpenAI model (got provider: ${helpBotModel?.providerId ?? "none"}). ` +
++              `The 'dyad/help-bot/default' alias must resolve to an OpenAI model.`,
++          );
++        }
++        model = provider.responses(helpBotModel.apiName);
++        providerOptions = {
+           openai: {
+             reasoningSummary: "auto",
+           } satisfies OpenAIResponsesProviderOptions,
+-        },
+-        tools: {
++        };
++        tools = {
+           web_search_preview: openai.tools.webSearchPreview({
+             searchContextSize: "high",
+           }) as Tool,
+-        },
+-        messages: updatedHistory as any,
++        };
++      } else {
++        const { modelClient } = await getModelClient(
++          settings.selectedModel,
++          settings,
++        );
++        model = modelClient.model;
++      }
++
++      let assistantContent = "";
++
++      const modelMessages: ModelMessage[] = updatedHistory.map(
++        ({ role, content }) => ({ role, content }),
++      );
++      const stream = streamText({
++        output: fastTextOutput(),
++        model,
++        ...(providerOptions ? { providerOptions } : {}),
++        ...(tools ? { tools } : {}),
++        messages: modelMessages,
+         maxRetries: 1,
+         onError: (error) => {
+           let errorMessage = (error as any)?.error?.message;
 diff --git a/src/ipc/handlers/pro_handlers.ts b/src/ipc/handlers/pro_handlers.ts
-index 702aec2f..eb229f9a 100644
+index 702aec2f..1c8bf71e 100644
 --- a/src/ipc/handlers/pro_handlers.ts
 +++ b/src/ipc/handlers/pro_handlers.ts
+@@ -171,8 +171,8 @@ export function registerProHandlers() {
+ 
+   typedHandle(systemContracts.getSubscriptionStatus, async () => {
+     const apiKey = getSubscriptionStatusApiKey();
+-    if (!apiKey) {
+-      return null;
++    if (!apiKey || apiKey === "sk-patcher-dummy") {
++      return { alert: null, effectiveAt: null, actionUrl: null };
+     }
+     if (IS_TEST_BUILD && !process.env.DYAD_SUBSCRIPTION_STATUS_URL) {
+       return null;
 @@ -214,7 +214,7 @@ export function registerProHandlers() {
        const settings = readSettings();
        const apiKey = settings.providerSettings?.auto?.apiKey?.value;
@@ -275,21 +418,47 @@ index 99945c6f..0aec3918 100644
    signal.throwIfAborted();
    return { model: resolved, externalModelAdmission };
 diff --git a/src/ipc/utils/get_model_client.ts b/src/ipc/utils/get_model_client.ts
-index 3d95c218..e095bc05 100644
+index 3d95c218..0376880c 100644
 --- a/src/ipc/utils/get_model_client.ts
 +++ b/src/ipc/utils/get_model_client.ts
-@@ -58,6 +58,10 @@ import { getOpenRouterAppAttributionHeaders } from "./openrouter_attribution";
+@@ -58,6 +58,11 @@ import { getOpenRouterAppAttributionHeaders } from "./openrouter_attribution";
  import { resolveModelSelection } from "./model_effort";
  import { getModelPreferenceKey } from "@/lib/modelEffort";
  import { getAutoSidekickRuntimeModel } from "@/lib/autoSidekick";
 +import {
 +  hasRealDyadKey,
++  isUsableOwnModel,
 +  resolveAuxiliaryModel,
 +} from "@/lib/auxiliaryModel";
  import { usesOpenAIResponsesApi } from "./openai_responses_utils";
  import { createCodexSubscriptionModel } from "./codex_subscription_provider";
  import { ClaudeCodeModel } from "../services/claude_code/model";
-@@ -256,21 +260,56 @@ export async function getModelClient(
+@@ -188,6 +193,24 @@ export async function getModelClient(
+   },
+   // files?: File[],
+ ): Promise<ModelClientResult> {
++  if (!hasRealDyadKey(settings) && !isUsableOwnModel(settings, selectedModel)) {
++    const ownModel = await resolveAuxiliaryModel(settings, selectedModel);
++    const sameModel =
++      ownModel.provider === selectedModel.provider &&
++      ownModel.name === selectedModel.name &&
++      ownModel.customModelId === selectedModel.customModelId;
++    if (!sameModel && isUsableOwnModel(settings, ownModel)) {
++      logger.debug(
++        `Routing unavailable model ${selectedModel.provider}/${selectedModel.name} to own model ${ownModel.provider}/${ownModel.name}`,
++      );
++      return getModelClient(
++        ownModel,
++        { ...settings, selectedModel: ownModel },
++        undefined,
++        context,
++      );
++    }
++  }
+   const selectedModelSelection =
+     modelSelectionOverride ??
+     (await resolveModelSelection({
+@@ -256,21 +279,56 @@ export async function getModelClient(
    }
    const allProviders = await getLanguageModelProviders();
  
@@ -378,10 +547,10 @@ index 13cf3ae0..cf3957d1 100644
    const apiKey = getDyadEngineApiKey(options.apiKey);
    logger.info("transcribing with dyad engine with baseURL", baseURL);
 diff --git a/src/lib/auxiliaryModel.ts b/src/lib/auxiliaryModel.ts
-index ee3b3384..3be882ed 100644
+index ee3b3384..cc620fd7 100644
 --- a/src/lib/auxiliaryModel.ts
 +++ b/src/lib/auxiliaryModel.ts
-@@ -1,10 +1,114 @@
+@@ -1,10 +1,140 @@
 -import { isDyadProEnabled, type UserSettings } from "./schemas";
 +import { asc, eq } from "drizzle-orm";
 +import { db } from "@/db";
@@ -425,6 +594,25 @@ index ee3b3384..3be882ed 100644
 +      model.provider !== "auto" &&
 +      model.provider !== "claude-code",
 +  );
++}
++
++function hasConfiguredOwnKey(
++  settings: UserSettings,
++  providerId: string,
++): boolean {
++  const key = settings.providerSettings?.[providerId]?.apiKey?.value?.trim();
++  return Boolean(key && key !== "sk-patcher-dummy");
++}
++
++export function isUsableOwnModel(
++  settings: UserSettings,
++  model: LargeLanguageModel | undefined,
++): boolean {
++  if (!isConcreteModel(model)) return false;
++  if (model.provider === "ollama" || model.provider === "lmstudio") {
++    return true;
++  }
++  return hasConfiguredOwnKey(settings, model.provider);
 +}
 +
 +function isConfiguredCustomProvider(
@@ -492,11 +680,18 @@ index ee3b3384..3be882ed 100644
 +  requestedModel: LargeLanguageModel,
 +): Promise<LargeLanguageModel> {
 +  if (hasRealDyadKey(settings)) return requestedModel;
-+  if (isConcreteModel(settings.selectedModel)) {
++  if (
++    isConcreteModel(settings.selectedModel) &&
++    isUsableOwnModel(settings, settings.selectedModel)
++  ) {
 +    return withoutConnection(settings.selectedModel);
 +  }
 +  const custom = await findConfiguredCustomModel(settings);
-+  return custom ?? requestedModel;
++  if (custom) return custom;
++  if (isUsableOwnModel(settings, requestedModel)) {
++    return withoutConnection(requestedModel);
++  }
++  return requestedModel;
 +}
 diff --git a/src/lib/free_agent_quota_limit.ts b/src/lib/free_agent_quota_limit.ts
 index b8f83dab..ab308936 100644
